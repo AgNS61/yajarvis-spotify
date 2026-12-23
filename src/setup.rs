@@ -16,6 +16,10 @@ const MAX_PACKAGE: u64 = 60 << 20;
 const NEED_DISK_KB: u64 = 40_000;
 const NEED_MEMORY_KB: u64 = 85_000;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Обновление хранит сжатый пакет рядом с установленным Soloist и заменяет файлы на месте.
+const NEED_UPDATE_KB: u64 = 30_000;
+/// Одно скачивание команда Soloist ждёт до пяти минут; оборвать её на распаковке нельзя.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -26,6 +30,18 @@ pub enum Stage {
     Failed(String, String),
     Done,
     Removed,
+    /// Обновлён до этой версии.
+    Updated(String),
+    /// Новее установленной версии нет.
+    Newest,
+}
+
+/// Сборка Soloist работает 90 дней, потом выходит с кодом 10. О сроке он пишет в свой журнал.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expiry {
+    Fine,
+    Soon,
+    Over,
 }
 
 /// Откуда качать и куда ставить; в тестах подменяется.
@@ -38,11 +54,13 @@ pub struct Env {
     pub check_memory: bool,
     /// Сколько после установки ждать запуска Soloist.
     pub settle: Duration,
+    /// Журнал Soloist: `start.sh` начинает его заново при каждом запуске.
+    pub log: PathBuf,
 }
 
 impl Default for Env {
     fn default() -> Self {
-        Env { release: RELEASE.into(), work: "/tmp/soloist-setup".into(), disk: "/data".into(), check_memory: true, settle: Duration::from_secs(20) }
+        Env { release: RELEASE.into(), work: "/tmp/soloist-setup".into(), disk: "/data".into(), check_memory: true, settle: Duration::from_secs(20), log: "/tmp/soloist.log".into() }
     }
 }
 
@@ -78,6 +96,8 @@ enum Job {
     Install(Order),
     Rekey(Order, PathBuf),
     Remove(PathBuf),
+    /// Папка Soloist.
+    Update(PathBuf),
 }
 
 #[derive(Clone)]
@@ -114,6 +134,25 @@ impl Setup {
         self.spawn(Job::Remove(script));
     }
 
+    /// Обновляет Soloist его же командой `soloist update`: ключ, имя колонки и настройки она сохраняет.
+    pub fn update(&self, dir: PathBuf) {
+        self.spawn(Job::Update(dir));
+    }
+
+    pub fn expiry(&self) -> Expiry {
+        let mut head = Vec::new();
+        // Срок Soloist проверяет при запуске, это начало журнала.
+        let _ = std::fs::File::open(&self.env.log).and_then(|f| f.take(64 * 1024).read_to_end(&mut head));
+        let head = String::from_utf8_lossy(&head);
+        if head.contains("client expired") {
+            Expiry::Over
+        } else if head.contains("update to continue using it") {
+            Expiry::Soon
+        } else {
+            Expiry::Fine
+        }
+    }
+
     fn spawn(&self, job: Job) {
         {
             let mut s = self.stage.lock().unwrap();
@@ -124,15 +163,20 @@ impl Setup {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let (done, said, result) = match &job {
-                Job::Install(order) => (Stage::Done, "установлен", me.run(order).await),
-                Job::Rekey(order, script) => (Stage::Done, "перезапущен с новым ключом", me.rekey(script, order).await),
-                Job::Remove(script) => (Stage::Removed, "удалён", me.uninstall(script).await),
+            let (said, result) = match &job {
+                Job::Install(order) => ("установлен", me.run(order).await.map(|()| Stage::Done)),
+                Job::Rekey(order, script) => ("перезапущен с новым ключом", me.rekey(script, order).await.map(|()| Stage::Done)),
+                Job::Remove(script) => ("удалён", me.uninstall(script).await.map(|()| Stage::Removed)),
+                Job::Update(dir) => ("обновлён", me.upgrade(dir).await),
             };
             let _ = std::fs::remove_dir_all(&me.env.work);
             let stage = match result {
-                Ok(()) => {
-                    eprintln!("spotify-плагин: Soloist {said}");
+                Ok(done) => {
+                    if done == Stage::Newest {
+                        eprintln!("spotify-плагин: новой версии Soloist нет");
+                    } else {
+                        eprintln!("spotify-плагин: Soloist {said}");
+                    }
                     done
                 }
                 Err((why, log)) => {
@@ -140,7 +184,7 @@ impl Setup {
                     // Установщик ключ не печатает, но на страницу и в журнал он не должен попасть никогда.
                     Stage::Failed(why, match &job {
                         Job::Install(order) | Job::Rekey(order, _) => log.replace(&order.key, "…"),
-                        Job::Remove(_) => log,
+                        Job::Remove(_) | Job::Update(_) => log,
                     })
                 }
             };
@@ -148,7 +192,7 @@ impl Setup {
             // «Установлен, запускается» — ненадолго: потом страница верит только самому Soloist.
             tokio::time::sleep(me.env.settle).await;
             let mut s = me.stage.lock().unwrap();
-            if matches!(*s, Stage::Done | Stage::Removed) {
+            if matches!(*s, Stage::Done | Stage::Removed | Stage::Updated(_) | Stage::Newest) {
                 *s = Stage::Idle;
             }
         });
@@ -231,8 +275,25 @@ impl Setup {
         std::fs::copy(script, &copy).map_err(|_| plain("не нашёл скрипт удаления"))?;
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(&copy);
-        self.execute(cmd, "").await?;
+        self.execute(cmd, "", INSTALL_TIMEOUT).await?;
         if script.exists() { Err(plain("файлы Soloist остались на колонке")) } else { Ok(()) }
+    }
+
+    async fn upgrade(&self, dir: &Path) -> Result<Stage, (String, String)> {
+        let plain = |why: &str| (why.to_string(), String::new());
+        self.say("Проверяю новую версию Soloist и ставлю её. Это займёт несколько минут");
+        std::fs::create_dir_all(&self.env.work).map_err(|_| plain("не удалось создать временную папку"))?;
+        if free_kb(dir).is_some_and(|kb| kb < NEED_UPDATE_KB) {
+            return Err(plain("на колонке мало места: для обновления нужно 30 МБ. Удалите ненужные плагины и попробуйте снова"));
+        }
+        let before = version(dir);
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg(dir.join(UPDATER)).arg("update");
+        self.execute(cmd, "", UPDATE_TIMEOUT).await?;
+        Ok(match version(dir) {
+            Some(now) if before.as_ref() != Some(&now) => Stage::Updated(now),
+            _ => Stage::Newest,
+        })
     }
 
     async fn rekey(&self, script: &Path, order: &Order) -> Result<(), (String, String)> {
@@ -244,7 +305,7 @@ impl Setup {
         replace_script(script, &new).map_err(|_| plain("не удалось записать настройки Soloist"))?;
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(script);
-        self.execute(cmd, "").await
+        self.execute(cmd, "", INSTALL_TIMEOUT).await
     }
 
     async fn install(&self, script: &Path, order: &Order) -> Result<(), (String, String)> {
@@ -255,10 +316,10 @@ impl Setup {
         };
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(script).args(["--linear", "--", &order.key, &order.name]).current_dir(script.parent().unwrap_or(Path::new("/")));
-        self.execute(cmd, &answers).await
+        self.execute(cmd, &answers, INSTALL_TIMEOUT).await
     }
 
-    async fn execute(&self, mut cmd: tokio::process::Command, answers: &str) -> Result<(), (String, String)> {
+    async fn execute(&self, mut cmd: tokio::process::Command, answers: &str, limit: Duration) -> Result<(), (String, String)> {
         let log = self.env.work.join("install.log");
         let out = std::fs::File::create(&log).map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
         let err = out.try_clone().map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
@@ -276,17 +337,27 @@ impl Setup {
             use tokio::io::AsyncWriteExt;
             let _ = stdin.write_all(answers.as_bytes()).await;
         }
-        let status = tokio::time::timeout(INSTALL_TIMEOUT, child.wait()).await;
+        let status = tokio::time::timeout(limit, child.wait()).await;
         let text = tail(&std::fs::read_to_string(&log).unwrap_or_default());
         match status {
             Ok(Ok(s)) if s.success() => Ok(()),
             Ok(_) => Err((reason(&text), text)),
             Err(_) => {
                 let _ = child.kill().await;
-                Err(("колонка не закончила за пять минут".into(), text))
+                Err((format!("колонка не закончила за {} минут", limit.as_secs() / 60), text))
             }
         }
     }
+}
+
+/// Команда управления Soloist внутри его папки.
+pub const UPDATER: &str = "bin/soloist-cli";
+
+/// Версия пакета Soloist из его файла `version`, например `v1.6.2`.
+pub fn version(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("version")).ok()?;
+    let v = text.lines().next()?.trim();
+    (!v.is_empty() && v.len() <= 20 && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))).then(|| v.to_string())
 }
 
 const PATH: &str = "/bin:/usr/bin:/sbin:/usr/sbin";
@@ -353,7 +424,7 @@ fn tail(text: &str) -> String {
 
 /// Причина словами установщика, если он её назвал.
 fn reason(log: &str) -> String {
-    log.lines().rev().find_map(|l| l.trim().strip_prefix("ERROR:")).map_or("установщик остановился с ошибкой".into(), |l| l.trim().trim_end_matches('.').to_string())
+    log.lines().rev().find_map(|l| l.trim().strip_prefix("ERROR:").or_else(|| l.trim().strip_prefix("Ошибка:"))).map_or("установщик остановился с ошибкой".into(), |l| l.trim().trim_end_matches('.').to_string())
 }
 
 fn free_kb(path: &Path) -> Option<u64> {

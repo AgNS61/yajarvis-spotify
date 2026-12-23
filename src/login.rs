@@ -3,7 +3,7 @@
 //! Секреты, коды и токены на страницу и в журнал не попадают.
 
 use crate::keys::{self, Keys, Source, Sources};
-use crate::setup::{Order, Setup, Stage};
+use crate::setup::{self, Expiry, Order, Setup, Stage};
 use crate::web::{self, Base, enc};
 use serde_json::{Map, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -539,6 +539,9 @@ pub struct View {
     pub client_id: String,
     /// Есть ли что удалять.
     pub soloist: bool,
+    /// Версия пакета Soloist, если он её записал.
+    pub version: Option<String>,
+    pub expiry: Expiry,
 }
 
 const CSS: &str = "*{box-sizing:border-box}:root{color-scheme:dark;--bg:#111113;--card:#1a1a1e;--line:#2b2b31;--soft:#232328;--text:#f2f2f4;--dim:#a3a3ad;--green:#1ed760;--amber:#ffb454;--red:#ff7a70}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}main{max-width:620px;margin:0 auto;padding:32px 20px 48px}h1{font-size:15px;font-weight:600;color:var(--dim);margin:0 0 16px}h2{font-size:26px;line-height:1.2;letter-spacing:-.01em;margin:0 0 8px}h3{font-size:16px;margin:0 0 4px}p{margin:0 0 16px}a{color:var(--text);text-underline-offset:3px}a:hover{color:var(--green)}:focus-visible{outline:2px solid var(--green);outline-offset:2px}\
@@ -596,7 +599,7 @@ pub fn render(v: &View) -> String {
     let csrf = format!("<input type=hidden name=csrf value=\"{}\">", e(&v.csrf));
     let step = v.step.unwrap_or_else(|| next_step(v));
     let running = matches!(v.stage, Stage::Running(_));
-    let starting = v.stage == Stage::Done && v.player == Player::Missing;
+    let starting = matches!(v.stage, Stage::Done | Stage::Updated(_)) && v.player == Player::Missing;
     // На вкладке с ходом работы полей нет: обновление не сбросит то, что человек печатает.
     let progress = (running && matches!(step, Step::Soloist | Step::Manage)) || (starting && step == Step::Soloist);
     let logged = matches!(v.logged, Some(Who::Known(_) | Who::Unknown));
@@ -610,6 +613,7 @@ pub fn render(v: &View) -> String {
     let soloist = match v.player {
         _ if running => ("no", "идёт работа"),
         Player::Ready => ("yes", "✓ работает"),
+        Player::Missing if v.expiry == Expiry::Over => ("no", "срок истёк"),
         Player::Missing => ("no", "не найден"),
         Player::LoggedOut => ("no", "ждёт подключения"),
         Player::Unknown => ("dim", "проверяется"),
@@ -633,10 +637,11 @@ pub fn render(v: &View) -> String {
     match step {
         _ if progress => {
             let what = match &v.stage {
-                Stage::Running(what) => what.as_str(),
-                _ => "Soloist установлен, запускается",
+                Stage::Running(what) => what.clone(),
+                Stage::Updated(to) => format!("Soloist обновлён до {to}, запускается"),
+                _ => "Soloist установлен, запускается".into(),
             };
-            o.push_str(&format!("<h2>Подождите немного</h2><p class=now role=status>{}…</p><p class=lead>Страница обновляется сама. Не выключайте колонку.</p>", e(what)));
+            o.push_str(&format!("<h2>Подождите немного</h2><p class=now role=status>{}…</p><p class=lead>Страница обновляется сама. Не выключайте колонку.</p>", e(&what)));
         }
         Step::Soloist => soloist_step(&mut o, v, &csrf),
         Step::App => app_step(&mut o, v, &csrf),
@@ -656,6 +661,22 @@ fn failed(o: &mut String, stage: &Stage) {
     }
 }
 
+/// Итог последнего обновления и форма с кнопкой.
+fn update_form(o: &mut String, v: &View, csrf: &str, button: &str) {
+    let have = v.version.as_deref().map(html_escape);
+    match (&v.stage, &have) {
+        (Stage::Updated(to), _) => o.push_str(&format!("<div class=msg role=status>Soloist обновлён до {}.</div>", html_escape(to))),
+        (Stage::Newest, Some(have)) => o.push_str(&format!("<div class=msg role=status>Новее {have} пока нет.</div>")),
+        (Stage::Newest, None) => o.push_str("<div class=msg role=status>Новой версии пока нет.</div>"),
+        _ => {}
+    }
+    o.push_str(&format!(
+        "<form method=post action=\"/update\">{csrf}<h3>Обновление плеера</h3><p>{}Ключ, имя колонки и вход сохранятся. Если найдётся новая версия, музыка прервётся на пару минут.</p><button{} type=submit>Обновить Soloist</button></form>",
+        have.map(|h| format!("Стоит {h}. ")).unwrap_or_default(),
+        button
+    ));
+}
+
 fn key_form(csrf: &str, button: &str) -> String {
     format!("<form method=post action=\"/soloist\">{csrf}<label>Новый ключ Soloist<input name=key type=password autocomplete=off maxlength=200 required></label><button class=sec type=submit>{button}</button></form>")
 }
@@ -665,9 +686,14 @@ fn soloist_step(o: &mut String, v: &View, csrf: &str) {
     match v.player {
         Player::Ready => {
             o.push_str("<h2>Плеер работает</h2><p class=lead>Soloist играет Spotify на самой колонке, а плагин им управляет.</p>");
+            if v.expiry == Expiry::Soon {
+                o.push_str("<div class=\"msg bad\" role=alert>Плеер скоро перестанет работать: Spotify выпускает его сборки на 90 дней. Обновите его.</div>");
+            }
             failed(o, &v.stage);
             let next = if v.links.is_none() { Step::App } else { Step::Login };
-            o.push_str(&format!("<p><a class=btn href=\"{}\">Дальше</a></p><details><summary>Поменять ключ Soloist</summary><p>Ключ берут на {key_page}. Плеер перезапустится, музыка прервётся.</p>{}</details>", next.path(), key_form(csrf, "Поменять ключ")));
+            o.push_str(&format!("<p><a class=btn href=\"{}\">Дальше</a></p>", next.path()));
+            update_form(o, v, csrf, " class=sec");
+            o.push_str(&format!("<details><summary>Поменять ключ Soloist</summary><p>Ключ берут на {key_page}. Плеер перезапустится, музыка прервётся.</p>{}</details>", key_form(csrf, "Поменять ключ")));
         }
         Player::LoggedOut => {
             o.push_str("<h2>Подключите колонку</h2><p class=lead>Soloist установлен. Осталось один раз выбрать колонку в приложении Spotify.</p>");
@@ -680,6 +706,12 @@ fn soloist_step(o: &mut String, v: &View, csrf: &str) {
             ));
         }
         Player::Unknown => o.push_str("<h2>Проверяю плеер</h2><p class=lead>Это займёт несколько секунд.</p><p><a class=\"btn sec\" href=\"/?step=soloist\">Обновить</a></p>"),
+        Player::Missing if v.expiry == Expiry::Over && v.soloist => {
+            o.push_str("<h2>Срок плеера истёк</h2><p class=lead>Spotify выпускает сборки Soloist на 90 дней, эта больше не запускается. Нужна более новая.</p>");
+            failed(o, &v.stage);
+            update_form(o, v, csrf, "");
+            o.push_str(&format!("<p class=lead>Если новой версии ещё нет, её должен выпустить автор пакета <a href=\"{SOLOIST_PACKAGE}\" target=_blank rel=noreferrer>soloist-station-lite</a>. Загляните сюда позже.</p>"));
+        }
         Player::Missing => {
             o.push_str("<h2>Поставьте плеер</h2><p class=lead>Soloist играет Spotify на самой колонке. Без него музыки не будет.</p>");
             failed(o, &v.stage);
@@ -914,6 +946,8 @@ impl Login {
             step,
             client_id: keys.client_id,
             soloist: self.soloist_file("start.sh").is_file(),
+            version: setup::version(&self.soloist_file("")),
+            expiry: self.setup.expiry(),
         };
         Response { status: 200, body: render(&v), cookie, location: None }
     }
@@ -940,7 +974,7 @@ impl Login {
                 see(Step::Login, flash)
             }
             ("GET", "/favicon.ico") => Response { status: 204, body: String::new(), cookie: None, location: None },
-            ("POST", "/creds" | "/code" | "/logout" | "/soloist" | "/remove") => {
+            ("POST", "/creds" | "/code" | "/logout" | "/soloist" | "/update" | "/remove") => {
                 // Форма должна прийти с этой же страницы.
                 let host = req.header("host").unwrap_or("");
                 if !origin_ok(host, req.header("origin"), req.header("referer")) {
@@ -954,6 +988,7 @@ impl Login {
                     "/creds" => (Step::App, self.save_creds(&form).await),
                     // Дальше страница обновляется сама: повторять отправку формы ей нельзя.
                     "/soloist" => return see(Step::Soloist, self.install(&form)),
+                    "/update" => return see(Step::Soloist, self.update()),
                     "/remove" => return see(Step::Manage, self.remove(&form)),
                     "/code" => (Step::Login, self.exchange(form_get(&form, "url"), REDIRECT_URI, now, sid.as_deref()).await),
                     _ => (Step::Manage, self.logout()),
@@ -962,7 +997,7 @@ impl Login {
                 let step = Some(if step == Step::App && !matches!(flash, Flash::Err(_)) { Step::Login } else { step });
                 self.page(flash, step, now, sid.as_deref(), host)
             }
-            (_, "/" | "/callback" | "/favicon.ico" | "/creds" | "/code" | "/logout" | "/soloist" | "/remove") => Response::plain(405, "Метод не поддерживается."),
+            (_, "/" | "/callback" | "/favicon.ico" | "/creds" | "/code" | "/logout" | "/soloist" | "/update" | "/remove") => Response::plain(405, "Метод не поддерживается."),
             _ => Response::plain(404, "Страница не найдена."),
         }
     }
@@ -1068,6 +1103,7 @@ impl Login {
                     Some(_) => "Вход сохранён, но Spotify его не подтвердил. Попробуйте войти ещё раз.".to_string(),
                 };
                 match &*self.player.lock().unwrap() {
+                    Player::Missing if self.setup.expiry() == Expiry::Over => format!("{login} У плеера Soloist истёк срок: нажмите «Настроить Spotify» и обновите его."),
                     Player::Missing => format!("{login} Soloist на колонке не отвечает: без него музыка не заиграет. Что делать, написано на странице входа."),
                     Player::LoggedOut => format!("{login} Soloist ещё не подключён: в приложении Spotify на телефоне выберите колонку в списке устройств."),
                     Player::Ready => format!("{login} Soloist работает."),
@@ -1106,6 +1142,15 @@ impl Login {
             }
             Err(e) => Flash::Err(e.into()),
         }
+    }
+
+    /// Кнопка «Обновить Soloist».
+    fn update(&self) -> Flash {
+        if !self.soloist_file(setup::UPDATER).is_file() {
+            return Flash::Err("Этот Soloist не умеет обновляться сам: обновите его тем же способом, каким ставили.".into());
+        }
+        self.setup.update(self.soloist_file(""));
+        Flash::None
     }
 
     /// Форма «Удалить с колонки».
@@ -1399,12 +1444,12 @@ mod tests {
             bridge: authorize_url("abcd1234clientid", BRIDGE_URI, "st\"<1.192.168.1.50:8899"),
             paste: authorize_url("abcd1234clientid", REDIRECT_URI, "st"),
         });
-        render(&View { csrf: "csrf-token".into(), flash: Flash::Ok("<b>x</b>".into()), logged, own_app, sources: Sources::default(), links, player, stage: Stage::Idle, step: None, client_id: "abcd1234clientid".into(), soloist: true })
+        render(&View { csrf: "csrf-token".into(), flash: Flash::Ok("<b>x</b>".into()), logged, own_app, sources: Sources::default(), links, player, stage: Stage::Idle, step: None, client_id: "abcd1234clientid".into(), soloist: true, version: None, expiry: Expiry::Fine })
     }
 
     fn on(step: Step, player: Player, keys: bool, logged: Option<Who>, stage: Stage) -> String {
         let links = keys.then(|| Links { bridge: "https://b".into(), paste: "https://p".into() });
-        render(&View { csrf: "c".into(), flash: Flash::None, logged, own_app: true, sources: Sources::default(), links, player, stage, step: Some(step), client_id: "id<1>".into(), soloist: player != Player::Missing })
+        render(&View { csrf: "c".into(), flash: Flash::None, logged, own_app: true, sources: Sources::default(), links, player, stage, step: Some(step), client_id: "id<1>".into(), soloist: player != Player::Missing, version: None, expiry: Expiry::Fine })
     }
 
     #[test]

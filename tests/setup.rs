@@ -43,7 +43,7 @@ async fn setup(tag: &str, script: &str, sum: Option<String>) -> (Setup, PathBuf)
     std::fs::create_dir_all(&dir).unwrap();
     let body = package(&dir, &script.replace("@DIR@", &dir.display().to_string()));
     let sum = sum.unwrap_or_else(|| Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect());
-    let env = Env { release: release(body, sum).await, work: dir.join("work"), disk: dir.clone(), check_memory: false, settle: Duration::from_millis(300) };
+    let env = Env { release: release(body, sum).await, work: dir.join("work"), disk: dir.clone(), check_memory: false, settle: Duration::from_millis(300), log: dir.join("soloist.log") };
     (Setup::new(env), dir)
 }
 
@@ -175,4 +175,93 @@ async fn removal_needs_confirmation_and_clears_what_was_ticked() {
     std::fs::write(solo.join("start.sh"), "").unwrap();
     assert!(remove(l.csrf(), "soloist=1&sure=1").await.1.contains("другим способом"));
     assert!(solo.join("start.sh").exists());
+}
+
+/// Стоящий Soloist: `start.sh`, `version` и `soloist-cli`, который ведёт себя как `script`.
+async fn installed(tag: &str, script: &str) -> (Arc<Login>, Setup, PathBuf) {
+    let (s, dir) = setup(tag, "", None).await;
+    let solo = dir.join("solo");
+    std::fs::create_dir_all(solo.join("bin")).unwrap();
+    std::fs::write(solo.join("start.sh"), format!("API_KEY=\"{KEY}\"\n")).unwrap();
+    std::fs::write(solo.join("version"), "v1.6.2\n").unwrap();
+    std::fs::write(solo.join("bin/soloist-cli"), script.replace("@DIR@", &dir.display().to_string())).unwrap();
+    let settings = serde_json::from_value(serde_json::json!({"soloist_dir": solo.display().to_string()})).unwrap();
+    let l = Arc::new(Login::new(dir.clone(), settings, Default::default(), Box::new(|_| {})).with_setup(s.clone()));
+    (l, s, dir)
+}
+
+async fn ask(l: &Arc<Login>, method: &str, path: &str, csrf: &str) -> String {
+    let (addr, h) = login::serve(l.clone(), login::bind("127.0.0.1:0".parse().unwrap()).unwrap()).unwrap();
+    let body = format!("csrf={csrf}");
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded");
+    c.write_all(format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = c.read_to_end(&mut out).await;
+    h.abort();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn update_uses_the_command_of_soloist_and_keeps_its_settings() {
+    let (l, s, dir) = installed("update", "#!/bin/sh\necho \"$@\" > @DIR@/args\necho v1.7.0 > @DIR@/solo/version\nsleep 20 &\n").await;
+    l.set_player(login::Player::Ready);
+    let page = ask(&l, "GET", "/?step=soloist", "").await;
+    assert!(page.contains("v1.6.2") && page.contains("action=\"/update\""), "{page}");
+    assert!(ask(&l, "POST", "/update", "чужой").await.starts_with("HTTP/1.1 403"));
+    assert!(ask(&l, "GET", "/update", "").await.starts_with("HTTP/1.1 405"));
+    assert_eq!(s.stage(), Stage::Idle);
+    let r = ask(&l, "POST", "/update", l.csrf()).await;
+    assert!(r.starts_with("HTTP/1.1 303") && r.contains("Location: /?step=soloist\r\n"), "{r}");
+    assert_eq!(finish(&s).await, Stage::Updated("v1.7.0".into()));
+    assert_eq!(std::fs::read_to_string(dir.join("args")).unwrap(), "update\n");
+    assert!(std::fs::read_to_string(dir.join("solo/start.sh")).unwrap().contains(KEY), "ключ не тронут");
+    // Пока новый Soloist запускается, страница ждёт, а не предлагает поставить его заново.
+    l.set_player(login::Player::Missing);
+    let page = ask(&l, "GET", "/?step=soloist", "").await;
+    assert!(page.contains("обновлён до v1.7.0") && page.contains("http-equiv=refresh") && !page.contains("Установить Soloist"), "{page}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn update_says_when_there_is_nothing_newer_and_when_it_failed() {
+    let (l, s, _) = installed("newest", "echo 'У вас уже установлена самая последняя версия!'\n").await;
+    l.set_player(login::Player::Ready);
+    ask(&l, "POST", "/update", l.csrf()).await;
+    assert_eq!(finish(&s).await, Stage::Newest);
+    assert!(ask(&l, "GET", "/?step=soloist", "").await.contains("Новее v1.6.2 пока нет"));
+
+    let (l, s, _) = installed("nonet", "echo 'Проверка'\necho 'Ошибка: Не удалось получить информацию о последнем релизе с GitHub.'\nexit 1\n").await;
+    ask(&l, "POST", "/update", l.csrf()).await;
+    let Stage::Failed(why, _) = finish(&s).await else { panic!() };
+    assert_eq!(why, "Не удалось получить информацию о последнем релизе с GitHub");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn soloist_without_its_update_command_is_left_alone() {
+    let (l, s, dir) = installed("old", "").await;
+    std::fs::remove_file(dir.join("solo/bin/soloist-cli")).unwrap();
+    ask(&l, "POST", "/update", l.csrf()).await;
+    assert_eq!(s.stage(), Stage::Idle);
+    assert!(ask(&l, "GET", "/?step=soloist", "").await.contains("не умеет обновляться"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn expired_build_is_named_instead_of_a_missing_player() {
+    let (l, _, dir) = installed("expired", "").await;
+    let log = dir.join("soloist.log");
+    l.set_player(login::Player::Missing);
+    let page = ask(&l, "GET", "/", "").await;
+    assert!(page.contains("Поставьте плеер") && !page.contains("истёк"), "{page}");
+
+    std::fs::write(&log, "client expired, please update to a newer version. Exiting with exit code 10\n").unwrap();
+    let page = ask(&l, "GET", "/", "").await;
+    assert!(page.contains("Срок плеера истёк") && page.contains("action=\"/update\"") && !page.contains("Поставьте плеер"), "{page}");
+    assert!(l.card_action("status", None).await.contains("срок"), "и кнопка «Проверить вход» называет причину");
+
+    // Работает, но сам предупреждает; старая запись о конце срока работающему плееру не мешает.
+    l.set_player(login::Player::Ready);
+    assert!(!ask(&l, "GET", "/?step=soloist", "").await.contains("истёк"));
+    std::fs::write(&log, "client expires in 5 days, update to continue using it\n").unwrap();
+    let page = ask(&l, "GET", "/?step=soloist", "").await;
+    assert!(page.contains("скоро перестанет работать") && page.contains("Плеер работает"), "{page}");
 }

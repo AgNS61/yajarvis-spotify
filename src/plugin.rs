@@ -51,6 +51,7 @@ const STARTING_FOR: Duration = Duration::from_secs(8);
 const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
 const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
 const NO_LIKES: &str = "В любимом Spotify пока пусто: поставьте лайк хотя бы одному треку.";
+const SHUFFLE_TOOL: &str = "spotify_shuffle";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
 const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
 const LOGGED_OUT_PREFIX: &str = "Spotify на колонке не в сети: откройте Spotify на телефоне и выберите ";
@@ -703,6 +704,24 @@ impl Shared {
         Some(json!({"handled": true, "answer": answer, "state": state}))
     }
 
+    /// Перемешать то, что играет, не трогая сам трек. `None` — Spotify не играет, и просьба не наша.
+    /// Пауза не помеха: ядро само ставит её, пока слушает команду.
+    async fn shuffle(&self, on: bool) -> Option<&'static str> {
+        let paused = {
+            let f = self.flags.lock().unwrap();
+            if f.stopped.is_some() {
+                return None;
+            }
+            f.paused
+        };
+        let sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
+        if sp.status != "playing" && !(paused && sp.status == "paused") {
+            return None;
+        }
+        let _ = self.queue.send((self.ctx.soloist.clone(), Op::Shuffle(on)));
+        Some(if on { "Перемешал." } else { "Включил по порядку." })
+    }
+
     /// Свои быстрые фразы: отвечают сразу, работа идёт в фоне. `None` — не наша фраза.
     async fn command(&self, text: &str) -> Option<Value> {
         let text = normalize(text);
@@ -711,21 +730,7 @@ impl Shared {
         }
         match music::phrase(&text)? {
             Phrase::Shuffle(on) => {
-                // Только пока играет Spotify: иначе «перемешай» не наше. Пауза не помеха:
-                // ядро само ставит её, пока слушает команду.
-                let paused = {
-                    let f = self.flags.lock().unwrap();
-                    if f.stopped.is_some() {
-                        return None;
-                    }
-                    f.paused
-                };
-                let sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
-                if sp.status != "playing" && !(paused && sp.status == "paused") {
-                    return None;
-                }
-                let _ = self.queue.send((self.ctx.soloist.clone(), Op::Shuffle(on)));
-                let answer = if on { "Перемешал." } else { "Включил по порядку." };
+                let answer = self.shuffle(on).await?;
                 Some(json!({"handled": true, "answer": answer}))
             }
             Phrase::Play { want, query } => {
@@ -967,6 +972,10 @@ impl Plugin for SpotifyPlugin {
                     Ok(json!({"message": act.unwrap_or("Spotify не ответил вовремя. Попробуйте ещё раз.".into())}))
                 }
                 "music" => Ok(sh.music(&params).await),
+                "tool" if params["name"] == SHUFFLE_TOOL => {
+                    let on = params["arguments"]["on"].as_bool().unwrap_or(true);
+                    Ok(sh.shuffle(on).await.unwrap_or(NOTHING).into())
+                }
                 "command" => {
                     let text = params.as_str().unwrap_or("");
                     let r = tokio::time::timeout(COMMAND_BUDGET, sh.command(text)).await.ok().flatten();
@@ -977,8 +986,20 @@ impl Plugin for SpotifyPlugin {
         })
     }
 
+    /// Музыку модель включает инструментом ядра, а перемешать играющее он не умеет.
     fn tools(&self) -> Vec<Value> {
-        Vec::new()
+        vec![json!({
+            "type": "function",
+            "name": SHUFFLE_TOOL,
+            "description": "Включить или выключить режим «вперемешку» для того, что уже играет в Spotify, не меняя музыку. \
+                Вызывай, когда просят «вперемешку», «перемешай», «включи режим вперемешку», «в случайном порядке», «по порядку», \
+                «выключи перемешивание» и не называют, что включить. play_music и «мои лайки» в этом случае не нужны.",
+            "parameters": {
+                "type": "object",
+                "properties": {"on": {"type": "boolean", "description": "true — вперемешку, false — по порядку"}},
+                "required": ["on"]
+            }
+        })]
     }
 
     fn configure(&self, settings: Map<String, Value>) {

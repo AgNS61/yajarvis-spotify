@@ -8,21 +8,24 @@ use std::time::Duration;
 
 /// Потолок сверки перемешивания от Play.
 pub const MAX_RECHECK: Duration = Duration::from_secs(6);
-/// Моменты сверки перемешивания (от Play): Spotify может вернуть прежнее позже.
-pub const RECHECKS: [Duration; 3] = [Duration::from_millis(1000), Duration::from_millis(2500), Duration::from_millis(5000)];
-/// Soloist меняет режим не сразу: Play следом за Shuffle ещё идёт в прежнем.
-const SETTLE: Duration = Duration::from_millis(300);
-/// Сверка для артиста: Spotify возвращает перемешивание вместе с первым треком, через 1–1,5 с.
-/// Ловим сразу, чтобы случайный трек не успел поиграть.
-const ARTIST_RECHECKS: [Duration; 7] = [
-    Duration::from_millis(700),
-    Duration::from_millis(1100),
-    Duration::from_millis(1500),
+/// Моменты сверки перемешивания (от Play). Spotify помнит режим каждого списка и возвращает его вместе
+/// с первым треком, через 0,4–1,5 с. Первые сверки частые, чтобы поправить ещё до звука.
+pub const RECHECKS: [Duration; 11] = [
+    Duration::from_millis(300),
+    Duration::from_millis(450),
+    Duration::from_millis(600),
+    Duration::from_millis(800),
+    Duration::from_millis(1000),
+    Duration::from_millis(1300),
+    Duration::from_millis(1600),
     Duration::from_millis(1900),
     Duration::from_millis(2500),
     Duration::from_millis(4000),
     Duration::from_millis(5500),
 ];
+
+/// Soloist меняет режим не сразу: Play следом за Shuffle ещё идёт в прежнем.
+const SETTLE: Duration = Duration::from_millis(150);
 /// Раньше этого прежний режим ещё может вернуться.
 const CALM_AFTER: Duration = Duration::from_millis(1900);
 
@@ -46,13 +49,7 @@ impl Player for Soloist {
 /// Запуск: команды по порядку (сбой не-Play
 /// игнорируется, сбой Play — ошибка), затем в фоне сверка перемешивания, т.к. Spotify может вернуть прежнее.
 pub async fn run_start(p: Arc<dyn Player>, ops: Vec<Op>, want_shuffle: Option<bool>) -> Result<(), String> {
-    let checks: &[Duration] = if artist_play(&ops).is_some() { &ARTIST_RECHECKS } else { &RECHECKS };
-    run_start_with(p, ops, want_shuffle, checks).await
-}
-
-/// Запуск артиста среди команд.
-fn artist_play(ops: &[Op]) -> Option<Op> {
-    ops.iter().find(|o| matches!(o, Op::Play(Some(u)) if u.starts_with("spotify:artist:"))).cloned()
+    run_start_with(p, ops, want_shuffle, &RECHECKS).await
 }
 
 /// Как `run_start`, но с заданными моментами сверки (от Play, по возрастанию; не дольше 6 с).
@@ -63,7 +60,8 @@ pub async fn run_start_with(
     checks: &[Duration],
 ) -> Result<(), String> {
     // Артиста включают ради популярных треков: случайный первый трек надо переиграть.
-    let artist = artist_play(&ops);
+    let uri = ops.iter().find_map(|o| if let Op::Play(Some(u)) = o { Some(u.clone()) } else { None }).unwrap_or_default();
+    let artist = uri.starts_with("spotify:artist:").then(|| Op::Play(Some(uri.clone())));
     let mut settle = false;
     for op in ops {
         let is_play = matches!(op, Op::Play(_));
@@ -87,7 +85,11 @@ pub async fn run_start_with(
             let mut wrong: Option<String> = None;
             for at in checks {
                 tokio::time::sleep_until(began + at).await;
-                let Some(s) = p.now().await.filter(|s| !s.status.is_empty()) else {
+                // Трек ещё не назван или играет прежний список: режим пока не наш.
+                let ours = |s: &SpotState| {
+                    !s.status.is_empty() && !s.title.is_empty() && (s.context.is_empty() || s.context == uri)
+                };
+                let Some(s) = p.now().await.filter(ours) else {
                     good = 0;
                     continue;
                 };

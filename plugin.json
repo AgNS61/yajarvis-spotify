@@ -10,7 +10,8 @@
   "icon": "music",
   "provides": [
     "music",
-    "commands"
+    "commands",
+    "tools"
   ],
   "main": "spotify-plugin",
   "min_core": "0.11.0",

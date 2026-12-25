@@ -13,7 +13,7 @@ struct Stub {
 impl Stub {
     fn new(status: &str) -> Arc<Stub> {
         Arc::new(Stub {
-            state: Mutex::new(SpotState { status: status.into(), uri: "u1".into(), ..Default::default() }),
+            state: Mutex::new(SpotState { status: status.into(), uri: "u1".into(), title: "Песня".into(), ..Default::default() }),
             ops: Mutex::new(vec![]),
         })
     }
@@ -142,7 +142,7 @@ impl Player for SlowStub {
                 *self.set_at.lock().unwrap() = Some(tokio::time::Instant::now());
             }
             Op::Play(_) => {
-                let late = self.set_at.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                let late = self.set_at.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(140));
                 self.played.lock().unwrap().push(late);
             }
             _ => {}
@@ -187,7 +187,7 @@ async fn artist_restart_waits_for_the_assistant() {
     assert_eq!(s.ops(), vec![Op::Shuffle(false), a.clone(), Op::Shuffle(false)]);
     s.state.lock().unwrap().status = "playing".into();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(s.ops().last(), Some(&a));
+    assert_eq!(s.ops().iter().filter(|o| **o == a).count(), 2);
 }
 
 /// Пока сверяли, попросили другое: не возвращаем артиста.
@@ -198,7 +198,33 @@ async fn artist_restart_gives_way_to_another_song() {
     let p = Arc::new(ShuffleStub { inner: s.clone(), after_play: true });
     run_start(p, vec![Op::Shuffle(false), a.clone()], Some(false)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(1300)).await;
-    *s.state.lock().unwrap() = SpotState { status: "playing".into(), uri: "u2".into(), ..Default::default() };
+    *s.state.lock().unwrap() = SpotState { status: "playing".into(), uri: "u2".into(), title: "Другая".into(), ..Default::default() };
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(s.ops(), vec![Op::Shuffle(false), a, Op::Shuffle(false)]);
+}
+
+/// Лог 25.12: «мои лайки вперемешку» начинали играть и через 2 секунды перескакивали. Spotify помнит
+/// режим лайков и возвращает его; это видно ещё до звука, тогда и надо переключать.
+#[tokio::test(flavor = "current_thread")]
+async fn liked_shuffle_is_corrected_before_the_song_is_heard() {
+    let s = Stub::new("buffering");
+    let p = Arc::new(ShuffleStub { inner: s.clone(), after_play: false });
+    run_start(p, vec![Op::Shuffle(true), Op::Play(Some("c".into()))], Some(true)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.ops()[2..], [Op::Shuffle(true), Op::Next]);
+}
+
+/// Пока трек не назван или играет ещё прежний список, режиму верить нельзя: лишний Next — это скип.
+#[tokio::test(flavor = "current_thread")]
+async fn shuffle_is_not_judged_by_a_stale_state() {
+    for stale in [
+        SpotState { status: "playing".into(), uri: "u1".into(), ..Default::default() },
+        SpotState { status: "playing".into(), uri: "u1".into(), title: "Песня".into(), context: "прежний".into(), ..Default::default() },
+    ] {
+        let s = Stub::new("playing");
+        *s.state.lock().unwrap() = stale;
+        run_start(s.clone(), vec![Op::Shuffle(true), Op::Play(Some("c".into()))], Some(true)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(s.ops(), [Op::Shuffle(true), Op::Play(Some("c".into()))]);
+    }
 }

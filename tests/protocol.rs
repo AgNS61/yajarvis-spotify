@@ -19,7 +19,7 @@ async fn init_then_command_then_shutdown() {
     write_frame(&mut stdin, &json!({"method":"init","params":{"api":1,"info":{},"settings":{"login_page":false}}})).await.unwrap();
     let reply = read_frame(&mut stdout).await.unwrap();
     assert_eq!(reply["result"]["api"], 1);
-    assert_eq!(reply["result"]["tools"], json!([]));
+    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 1);
 
     write_frame(&mut stdin, &json!({"method":"command","params":"привет"})).await.unwrap();
     assert_eq!(read_frame(&mut stdout).await.unwrap(), json!({"result":null}));
@@ -158,9 +158,10 @@ async fn ms(n: u64) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn no_tools_any_more() {
+async fn music_is_started_only_by_the_core_tool() {
     let p = harness::start("tools", None).await;
-    assert_eq!(p.tools, json!([]));
+    let names: Vec<&str> = p.tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, ["spotify_shuffle"]);
     p.finish().await;
 }
 
@@ -188,6 +189,25 @@ async fn shuffle_phrase_only_while_spotify_plays() {
     // Ядро переключилось на другой источник: «перемешай» уже не наше.
     p.music("stop", json!(null)).await;
     assert_eq!(p.call("command", json!("по порядку")).await, json!(null));
+    p.finish().await;
+}
+
+/// Лог 25.12: на «вперемешку» Джарвис включал лайки: другого способа перемешать у модели не было.
+#[tokio::test(flavor = "current_thread")]
+async fn assistant_can_shuffle_what_is_playing() {
+    let mut p = harness::start("shuffletool", None).await;
+    let tool = p.tools[0].clone();
+    assert_eq!((&tool["type"], &tool["name"]), (&json!("function"), &json!("spotify_shuffle")));
+    assert_eq!(tool["parameters"]["required"], json!(["on"]));
+    let ask = |on: bool| json!({"name": "spotify_shuffle", "arguments": {"on": on}});
+    assert_eq!(p.call("tool", ask(true)).await, "Spotify сейчас ничего не играет.");
+    p.playing();
+    // Ядро ставит музыку на паузу, пока слушает просьбу.
+    p.music("pause", json!(null)).await;
+    p.wait_log(1).await;
+    assert_eq!(p.call("tool", ask(true)).await, "Перемешал.");
+    assert_eq!(p.call("tool", ask(false)).await, "Включил по порядку.");
+    assert_eq!(p.wait_log(3).await, ["pause", "shuffle on", "shuffle off"]);
     p.finish().await;
 }
 
@@ -642,7 +662,7 @@ fn settings_json_is_valid_manifest() {
         assert_eq!(m[k], v, "{k}");
     }
     assert_eq!(m["api"], 1);
-    assert_eq!(m["provides"], serde_json::json!(["music", "commands"]));
+    assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools"]));
     // Настраивать нечего: вход и ключи — в мастере, который открывает кнопка карточки.
     assert_eq!(m["settings"], json!([]));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();

@@ -11,7 +11,20 @@ pub const MAX_RECHECK: Duration = Duration::from_secs(6);
 /// Моменты сверки перемешивания (от Play): Spotify может вернуть прежнее позже.
 pub const RECHECKS: [Duration; 3] = [Duration::from_millis(1000), Duration::from_millis(2500), Duration::from_millis(5000)];
 /// Soloist меняет режим не сразу: Play следом за Shuffle ещё идёт в прежнем.
-const SETTLE: Duration = Duration::from_secs(1);
+const SETTLE: Duration = Duration::from_millis(300);
+/// Сверка для артиста: Spotify возвращает перемешивание вместе с первым треком, через 1–1,5 с.
+/// Ловим сразу, чтобы случайный трек не успел поиграть.
+const ARTIST_RECHECKS: [Duration; 7] = [
+    Duration::from_millis(700),
+    Duration::from_millis(1100),
+    Duration::from_millis(1500),
+    Duration::from_millis(1900),
+    Duration::from_millis(2500),
+    Duration::from_millis(4000),
+    Duration::from_millis(5500),
+];
+/// Раньше этого прежний режим ещё может вернуться.
+const CALM_AFTER: Duration = Duration::from_millis(1900);
 
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -33,7 +46,13 @@ impl Player for Soloist {
 /// Запуск: команды по порядку (сбой не-Play
 /// игнорируется, сбой Play — ошибка), затем в фоне сверка перемешивания, т.к. Spotify может вернуть прежнее.
 pub async fn run_start(p: Arc<dyn Player>, ops: Vec<Op>, want_shuffle: Option<bool>) -> Result<(), String> {
-    run_start_with(p, ops, want_shuffle, &RECHECKS).await
+    let checks: &[Duration] = if artist_play(&ops).is_some() { &ARTIST_RECHECKS } else { &RECHECKS };
+    run_start_with(p, ops, want_shuffle, checks).await
+}
+
+/// Запуск артиста среди команд.
+fn artist_play(ops: &[Op]) -> Option<Op> {
+    ops.iter().find(|o| matches!(o, Op::Play(Some(u)) if u.starts_with("spotify:artist:"))).cloned()
 }
 
 /// Как `run_start`, но с заданными моментами сверки (от Play, по возрастанию; не дольше 6 с).
@@ -44,7 +63,7 @@ pub async fn run_start_with(
     checks: &[Duration],
 ) -> Result<(), String> {
     // Артиста включают ради популярных треков: случайный первый трек надо переиграть.
-    let artist = ops.iter().find(|o| matches!(o, Op::Play(Some(u)) if u.starts_with("spotify:artist:"))).cloned();
+    let artist = artist_play(&ops);
     let mut settle = false;
     for op in ops {
         let is_play = matches!(op, Op::Play(_));
@@ -64,31 +83,40 @@ pub async fn run_start_with(
         tokio::spawn(async move {
             let began = tokio::time::Instant::now();
             let (mut first, mut good) = (true, 0);
+            // Случайный трек, вместо которого надо включить популярное.
+            let mut wrong: Option<String> = None;
             for at in checks {
                 tokio::time::sleep_until(began + at).await;
-                match p.now().await {
-                    Some(s) if !s.status.is_empty() && s.shuffle == want => {
-                        good += 1;
-                        if good >= 2 {
-                            return;
-                        }
+                let Some(s) = p.now().await.filter(|s| !s.status.is_empty()) else {
+                    good = 0;
+                    continue;
+                };
+                if s.shuffle != want {
+                    good = 0;
+                    let _ = p.cmd(Op::Shuffle(want)).await;
+                    if want && first {
+                        let _ = p.cmd(Op::Next).await;
                     }
-                    Some(s) if !s.status.is_empty() => {
-                        good = 0;
-                        let _ = p.cmd(Op::Shuffle(want)).await;
-                        if want && first {
-                            let _ = p.cmd(Op::Next).await;
-                        }
-                        if let (false, true, Some(play)) = (want, first, &artist) {
-                            tokio::time::sleep(SETTLE).await;
-                            // Пока ждали, могли попросить другое или позвать ассистента: тогда не мешаем.
-                            if p.now().await.is_some_and(|n| n.uri == s.uri && n.status == "playing") {
-                                let _ = p.cmd(play.clone()).await;
-                            }
-                        }
-                        first = false;
+                    if !want && first && artist.is_some() {
+                        tokio::time::sleep(SETTLE).await;
+                        wrong = Some(s.uri);
                     }
-                    _ => good = 0,
+                    first = false;
+                } else {
+                    good += 1;
+                }
+                if let (Some(uri), Some(play)) = (&wrong, &artist) {
+                    match p.now().await {
+                        Some(n) if n.uri != *uri => wrong = None,
+                        // На паузе ждём: музыку остановил ассистент, запуск перебил бы его.
+                        Some(n) if n.status == "playing" => {
+                            let _ = p.cmd(play.clone()).await;
+                            wrong = None;
+                        }
+                        _ => {}
+                    }
+                } else if good >= 2 && at >= CALM_AFTER {
+                    return;
                 }
             }
         });

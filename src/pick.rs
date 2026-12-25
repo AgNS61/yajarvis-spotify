@@ -3,6 +3,9 @@
 use serde_json::Value;
 
 const ACCEPT_SCORE: f32 = 0.6;
+/// Сколько слов считаем строчкой из песни: без артиста и вместе с ним.
+const LINE_WORDS: usize = 5;
+const LINE_WORDS_WITH_ARTIST: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -86,6 +89,50 @@ fn artist_names(v: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// Расстояние Левенштейна: сколько букв отличается.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let cost = if x == *y { diag } else { diag + 1 };
+            diag = row[j + 1];
+            row[j + 1] = cost.min(diag + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// Слово запроса — имя артиста, возможно расслышанное с ошибкой: «Миладзе» и Meladze.
+fn names_artist(word: &str, artists: &str) -> bool {
+    let w = translit(word);
+    let slips = match w.chars().count() {
+        0..=4 => return false,
+        5..=7 => 1,
+        _ => 2,
+    };
+    translit(&norm(artists)).split(' ').any(|a| a.chars().count() >= 5 && distance(&w, a) <= slips)
+}
+
+/// Песню просят строчкой из текста. Spotify ищет и по тексту, но в ответе его нет, поэтому
+/// названию верить нельзя: нужен артист из запроса или одна песня в выдаче дважды.
+fn by_line(words: &[String], search: &Value) -> Option<Pick> {
+    let tracks: Vec<&Value> = search.pointer("/tracks/items")?.as_array()?.iter().filter(|t| !s(t, "/uri").is_empty() && !s(t, "/name").is_empty()).collect();
+    let named = tracks.iter().find(|t| {
+        let artists = artist_names(t);
+        let rest = words.iter().filter(|w| !names_artist(w, &artists)).count();
+        rest < words.len() && rest >= LINE_WORDS_WITH_ARTIST
+    });
+    let found = named.or_else(|| {
+        let top = tracks.first()?;
+        let again = tracks[1..].iter().any(|t| norm(s(t, "/name")) == norm(s(top, "/name")));
+        (words.len() >= LINE_WORDS && again).then_some(top)
+    })?;
+    Some(Pick { uri: s(found, "/uri").to_string(), label: format!("{} — {}", artist_names(found), s(found, "/name")) })
+}
+
 struct Cand {
     uri: String,
     label: String,
@@ -132,7 +179,8 @@ fn candidates(kind: Kind, search: &Value) -> Vec<Cand> {
     out
 }
 
-/// Сверка: берём первый результат Spotify, в котором узнаётся запрос (≥ 0.6 слов).
+/// Сверка: берём первый результат Spotify, в котором узнаётся запрос (≥ 0.6 слов),
+/// иначе пробуем узнать песню по строчке из текста.
 pub fn pick(query: &str, kind: Kind, search: &Value) -> Option<Pick> {
     let words = query_words(query);
     if words.is_empty() {
@@ -156,6 +204,7 @@ pub fn pick(query: &str, kind: Kind, search: &Value) -> Option<Pick> {
         .iter()
         .find(|c| score(&words, &c.hay) >= ACCEPT_SCORE)
         .map(|c| Pick { uri: c.uri.clone(), label: c.label.clone() })
+        .or_else(|| matches!(kind, Kind::Any | Kind::Track).then(|| by_line(&words, search)).flatten())
 }
 
 #[cfg(test)]
@@ -164,6 +213,9 @@ fn fixture(name: &str) -> Value {
         "search_kino.json" => include_str!("../tests/fixtures/search_kino.json"),
         "search_obzor.json" => include_str!("../tests/fixtures/search_obzor.json"),
         "search_podcast.json" => include_str!("../tests/fixtures/search_podcast.json"),
+        "search_line_artist.json" => include_str!("../tests/fixtures/search_line_artist.json"),
+        "search_line.json" => include_str!("../tests/fixtures/search_line.json"),
+        "search_recipe.json" => include_str!("../tests/fixtures/search_recipe.json"),
         _ => panic!("unknown fixture {name}"),
     };
     serde_json::from_str(text).unwrap()
@@ -175,5 +227,25 @@ mod tests {
     #[test] fn pick_artist_for_band_name() { let v = fixture("search_kino.json"); assert!(pick("кино", Kind::Any, &v).unwrap().uri.starts_with("spotify:artist:")); }
     #[test] fn pick_rejects_video_like_query() { let v = fixture("search_obzor.json"); assert!(pick("обзор айфона 17", Kind::Any, &v).is_none()); }
     #[test] fn pick_podcast_show() { let v = fixture("search_podcast.json"); assert!(pick("Lex Fridman Podcast", Kind::Podcast, &v).unwrap().uri.starts_with("spotify:show:")); }
+    /// Лог 25.12: песню просят строчкой из текста, артист распознан с опечаткой.
+    #[test] fn pick_song_by_line_and_misheard_artist() {
+        let v = fixture("search_line_artist.json");
+        let p = pick("Миладзе Откуда ты на мою голову взялась", Kind::Any, &v).unwrap();
+        assert_eq!(p.label, "Valery Meladze, Вахтанг — Свет уходящего солнца");
+        assert!(p.uri.starts_with("spotify:track:"));
+    }
+    #[test] fn pick_song_by_line_alone() {
+        let v = fixture("search_line.json");
+        let p = pick("Откуда ты на мою голову взялась", Kind::Any, &v).unwrap();
+        assert_eq!(p.label, "Valery Meladze, Вахтанг — Свет уходящего солнца");
+    }
+    #[test] fn pick_line_needs_enough_words() {
+        let v = fixture("search_line_artist.json");
+        assert!(pick("Миладзе новый клип", Kind::Any, &v).is_none());
+        assert!(pick("рецепт борща с говядиной", Kind::Any, &fixture("search_recipe.json")).is_none());
+    }
+    #[test] fn pick_line_is_only_for_songs() {
+        assert!(pick("Миладзе Откуда ты на мою голову взялась", Kind::Album, &fixture("search_line_artist.json")).is_none());
+    }
     #[test] fn pick_skips_nulls() { let v = serde_json::json!({"tracks":{"items":[null]}}); assert!(pick("что угодно", Kind::Any, &v).is_none()); }
 }

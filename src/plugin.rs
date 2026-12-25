@@ -50,6 +50,7 @@ const STARTING_FOR: Duration = Duration::from_secs(8);
 /// Сколько ждать запуска, который Soloist принял, но не подтвердил.
 const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
 const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
+const NO_LIKES: &str = "В любимом Spotify пока пусто: поставьте лайк хотя бы одному треку.";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
 const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
 const LOGGED_OUT_PREFIX: &str = "Spotify на колонке не в сети: откройте Spotify на телефоне и выберите ";
@@ -68,6 +69,11 @@ fn short(e: &str) -> String {
 
 fn fail(e: &str) -> String {
     format!("Spotify не ответил: {}.", short(e))
+}
+
+/// Пустое любимое — не сбой Spotify.
+fn liked_fail(e: &str) -> String {
+    if e == web::EMPTY_LIKED { NO_LIKES.into() } else { fail(e) }
 }
 
 /// Всё, что зависит от настроек; при `configure` собирается заново.
@@ -242,11 +248,11 @@ impl Shared {
             },
             Want::Liked | Want::LikedShuffle => match web::liked_uri(&c.keys, &c.store).await {
                 Ok(u) => (u, "Любимое".to_string(), Some(want == Want::LikedShuffle)),
-                Err(e) => return Err(fail(&e)),
+                Err(e) => return Err(liked_fail(&e)),
             },
             Want::Wave => match web::wave_uri(&c.keys, &c.store).await {
                 Ok(u) => (u, "Рекомендации".to_string(), None),
-                Err(e) => return Err(fail(&e)),
+                Err(e) => return Err(liked_fail(&e)),
             },
         };
         Ok(Plan::new(uri, label, shuffle))

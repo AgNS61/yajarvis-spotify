@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 const ACCOUNTS: &str = "https://accounts.spotify.com";
 const API: &str = "https://api.spotify.com";
+/// В аккаунте нет ни одного лайка: ни любимого, ни рекомендаций по нему.
+pub const EMPTY_LIKED: &str = "в любимом пусто";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Базовые адреса; подменяются в тестах.
@@ -350,11 +352,21 @@ pub async fn like(keys: &Keys, uri: &str, on: bool, store_path: &Path) -> Result
 }
 
 pub async fn liked_uri(keys: &Keys, store_path: &Path) -> Result<String, String> {
+    liked_uri_at(&Base::default(), keys, store_path).await
+}
+
+pub async fn liked_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result<String, String> {
+    // Soloist примет и пустое любимое, но ничего не заиграет. Не узнали число — включаем как есть.
+    if keys.has_user()
+        && let Ok(v) = user_get(keys, base, store_path, tracks_url(&base.api, 1, 0)).await
+        && v.get("total").and_then(Value::as_u64) == Some(0)
+    {
+        return Err(EMPTY_LIKED.into());
+    }
     if !keys.liked_uri.is_empty() {
         return Ok(keys.liked_uri.clone());
     }
-    let base = Base::default();
-    let r = user_call(keys, &base, store_path, "GET", format!("{}/v1/me", base.api)).await?;
+    let r = user_call(keys, base, store_path, "GET", format!("{}/v1/me", base.api)).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("spotify me: HTTP {}", r.status));
     }
@@ -372,18 +384,21 @@ fn random_u64() -> u64 {
 }
 
 pub async fn wave_uri(keys: &Keys, store_path: &Path) -> Result<String, String> {
-    let base = Base::default();
-    let r = user_call(keys, &base, store_path, "GET", tracks_url(&base.api, 1, 0)).await?;
+    wave_uri_at(&Base::default(), keys, store_path).await
+}
+
+pub async fn wave_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result<String, String> {
+    let r = user_call(keys, base, store_path, "GET", tracks_url(&base.api, 1, 0)).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("spotify tracks: HTTP {}", r.status));
     }
     let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify tracks: ответ не разобрать".to_string())?;
     let total = parse_total(&v);
     if total == 0 {
-        return Err("в любимом пусто".into());
+        return Err(EMPTY_LIKED.into());
     }
     let off = random_u64() % total;
-    let r = user_call(keys, &base, store_path, "GET", tracks_url(&base.api, 1, off)).await?;
+    let r = user_call(keys, base, store_path, "GET", tracks_url(&base.api, 1, off)).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("spotify tracks: HTTP {}", r.status));
     }

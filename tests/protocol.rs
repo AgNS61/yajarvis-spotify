@@ -631,7 +631,7 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(m["settings"], json!([]));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
-    assert_eq!(m["version"], "0.3.4");
+    assert_eq!(m["version"], "0.3.5");
     let d = m["description"].as_str().unwrap();
     assert!(!d.contains("8899"), "{d}");
     assert!(d.chars().count() < 260, "описание длинное: {}", d.chars().count());

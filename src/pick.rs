@@ -55,6 +55,40 @@ fn translit(s: &str) -> String {
     out
 }
 
+/// Как слово звучит: «Скриптонит» и Skryptonite, «Макс» и Max, «Рианна» и Rihanna.
+fn sound(s: &str) -> String {
+    let t = translit(s).replace('x', "ks").replace("ck", "k").replace('w', "v").replace('y', "i");
+    let mut out = String::with_capacity(t.len());
+    let mut it = t.chars().peekable();
+    while let Some(ch) = it.next() {
+        let ch = match ch {
+            // Немая «e» на конце слова: Billie, Skryptonite.
+            'e' if it.peek().is_none_or(|n| *n == ' ') && out.ends_with(char::is_alphanumeric) => continue,
+            'h' if !out.ends_with(['s', 'c', 'z', 'k']) => continue,
+            'c' if it.peek() != Some(&'h') => 'k',
+            c => c,
+        };
+        if !out.ends_with(ch) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Имена звучат одинаково; в длинном прощаем одну букву.
+fn sounds_same(a: &str, b: &str) -> bool {
+    let (a, b) = (sound(a), sound(b));
+    a == b || (a.chars().count() >= 6 && distance(&a, &b) <= 1)
+}
+
+/// Запрос — имя артиста целиком или его фамилия: «Меладзе» — это Valery Meladze, но «Время» — не «Время и Стекло».
+fn names_whole_artist(words: &[String], name: &str) -> bool {
+    let name = norm(name);
+    let known = |w: &String| w.chars().count() >= 4 && name.split(' ').any(|n| sounds_same(w, n));
+    let surname = || words.last().zip(name.split(' ').next_back()).is_some_and(|(w, n)| sounds_same(w, n));
+    sounds_same(&words.join(" "), &name) || (words.iter().all(known) && surname())
+}
+
 fn query_words(query: &str) -> Vec<String> {
     norm(query).split(' ').filter(|w| !w.is_empty() && !STOP_WORDS.contains(w)).map(str::to_string).collect()
 }
@@ -73,8 +107,8 @@ fn score(words: &[String], hay: &str) -> f32 {
     }
     let plain = norm(hay);
     let plain_hits = words.iter().filter(|w| word_hit(w, &plain)).count();
-    let tr_hay = translit(&plain);
-    let tr_hits = words.iter().filter(|w| word_hit(&translit(w), &tr_hay)).count();
+    let tr_hay = sound(&plain);
+    let tr_hits = words.iter().filter(|w| word_hit(&sound(w), &tr_hay)).count();
     plain_hits.max(tr_hits) as f32 / words.len() as f32
 }
 
@@ -133,11 +167,39 @@ fn by_line(words: &[String], search: &Value) -> Option<Pick> {
     Some(Pick { uri: s(found, "/uri").to_string(), label: format!("{} — {}", artist_names(found), s(found, "/name")) })
 }
 
+/// Сколько из найденных песен должны быть его, чтобы поверить похожему имени и чтобы поверить без имени.
+const LEADER_SONGS: usize = 2;
+const LEADER_SONGS_UNNAMED: usize = 3;
+
+/// Запрос — артист, которого Spotify пишет иначе. Сам поиск его узнаёт: ставит первым и отдаёт
+/// его песни. Чужой трек с этим словом в названии артиста не заменяет.
+fn leader(words: &[String], search: &Value) -> Option<Pick> {
+    let first = search.pointer("/artists/items")?.as_array()?.iter().find(|a| !a.is_null())?;
+    let (uri, name) = (s(first, "/uri"), s(first, "/name"));
+    if uri.is_empty() || name.is_empty() {
+        return None;
+    }
+    let by_him = |t: &&Value| t.get("artists").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| s(x, "/name") == name));
+    let tracks = search.pointer("/tracks/items")?.as_array()?;
+    let songs: Vec<&Value> = tracks.iter().filter(by_him).collect();
+    let named = names_whole_artist(words, name);
+    // «Тупак» и 2Pac по буквам не сверить: верим поиску, если это не название песни и не «артист + что-то».
+    let unnamed = || {
+        words.len() <= 2
+            && songs.len() >= LEADER_SONGS_UNNAMED
+            && tracks.first().is_some_and(|t| norm(s(t, "/name")) != words.join(" "))
+            && !words.iter().any(|w| names_whole_artist(std::slice::from_ref(w), name))
+            && !songs.iter().any(|t| score(words, s(t, "/name")) > 0.0)
+    };
+    ((named && songs.len() >= LEADER_SONGS) || unnamed()).then(|| Pick { uri: uri.to_string(), label: name.to_string() })
+}
+
 struct Cand {
     uri: String,
     label: String,
     hay: String,
     is_artist: bool,
+    is_track: bool,
     name: String,
 }
 
@@ -173,7 +235,7 @@ fn candidates(kind: Kind, search: &Value) -> Vec<Cand> {
                 "shows" => (name.to_string(), format!("{name} {}", s(it, "/publisher")), false),
                 _ => (name.to_string(), format!("{name} {} {}", s(it, "/show/name"), s(it, "/show/publisher")), false),
             };
-            out.push(Cand { uri: uri.to_string(), label, hay, is_artist, name: name.to_string() });
+            out.push(Cand { uri: uri.to_string(), label, hay, is_artist, is_track: *sec == "tracks", name: name.to_string() });
         }
     }
     out
@@ -188,7 +250,15 @@ pub fn pick(query: &str, kind: Kind, search: &Value) -> Option<Pick> {
     }
     let cands = candidates(kind, search);
     let q_full = words.join(" ");
+    if kind == Kind::Artist
+        && let Some(c) = cands.iter().find(|c| names_whole_artist(&words, &c.name))
+    {
+        return Some(Pick { uri: c.uri.clone(), label: c.label.clone() });
+    }
     if kind == Kind::Any {
+        if let Some(p) = leader(&words, search) {
+            return Some(p);
+        }
         let q_tr = translit(&q_full);
         let exact = cands.iter().find(|c| {
             c.is_artist && {
@@ -196,13 +266,20 @@ pub fn pick(query: &str, kind: Kind, search: &Value) -> Option<Pick> {
                 n == q_full || translit(&n) == q_tr
             }
         });
-        if let Some(c) = exact {
+        // Тёзка песни: группа «Группа крови» есть, но просят песню Кино.
+        let song = cands.iter().find(|c| c.is_track && norm(&c.name) == q_full);
+        let sings = |c: &Cand| cands.iter().any(|t| t.is_track && t.label.starts_with(&c.name));
+        if let Some(c) = exact.map(|a| if sings(a) { a } else { song.unwrap_or(a) }) {
             return Some(Pick { uri: c.uri.clone(), label: c.label.clone() });
         }
     }
+    // «Скриптонит 104» — два артиста: подборка с ними лучше одного их трека.
+    let titled = |c: &&Cand| score(&words, &c.name) > 0.0;
+    let fits = |c: &&Cand| score(&words, &c.hay) >= ACCEPT_SCORE;
     cands
         .iter()
-        .find(|c| score(&words, &c.hay) >= ACCEPT_SCORE)
+        .find(|c| fits(c) && titled(c))
+        .or_else(|| cands.iter().find(fits))
         .map(|c| Pick { uri: c.uri.clone(), label: c.label.clone() })
         .or_else(|| matches!(kind, Kind::Any | Kind::Track).then(|| by_line(&words, search)).flatten())
 }
@@ -215,6 +292,7 @@ fn fixture(name: &str) -> Value {
         "search_podcast.json" => include_str!("../tests/fixtures/search_podcast.json"),
         "search_line_artist.json" => include_str!("../tests/fixtures/search_line_artist.json"),
         "search_line.json" => include_str!("../tests/fixtures/search_line.json"),
+        "search_artists.json" => include_str!("../tests/fixtures/search_artists.json"),
         "search_recipe.json" => include_str!("../tests/fixtures/search_recipe.json"),
         _ => panic!("unknown fixture {name}"),
     };
@@ -246,6 +324,34 @@ mod tests {
     }
     #[test] fn pick_line_is_only_for_songs() {
         assert!(pick("Миладзе Откуда ты на мою голову взялась", Kind::Album, &fixture("search_line_artist.json")).is_none());
+    }
+    /// Лог 25.12: «включи Скриптонита» включало чужой ремикс с этим словом в названии,
+    /// потому что в Spotify артист записан латиницей: Skryptonite.
+    #[test] fn pick_artist_spelled_differently() {
+        let v = fixture("search_artists.json");
+        for (q, name) in [
+            ("Скриптонит", "Skryptonite"), ("Рианна", "Rihanna"), ("Металлика", "Metallica"), ("Макс Корж", "Max Korzh"),
+            ("Меладзе", "Valery Meladze"), ("Билли Айлиш", "Billie Eilish"), ("Тупак", "2Pac"), ("Оксимирон", "Oxxxymiron"), ("Баста", "Basta"),
+        ] {
+            let p = pick(q, Kind::Any, &v[q]).unwrap_or_else(|| panic!("{q}"));
+            assert_eq!(p.label, name, "{q}");
+            assert!(p.uri.starts_with("spotify:artist:"), "{q}");
+        }
+        assert_eq!(pick("Скриптонит", Kind::Artist, &v["Скриптонит"]).unwrap().label, "Skryptonite");
+    }
+    #[test] fn pick_two_artists_prefer_a_collection() {
+        let v = fixture("search_artists.json");
+        assert!(pick("Скриптонит 104", Kind::Any, &v["Скриптонит 104"]).unwrap().uri.starts_with("spotify:playlist:"));
+    }
+    #[test] fn pick_song_stays_a_song() {
+        let v = fixture("search_artists.json");
+        for (q, label) in [
+            ("Скриптонит Это любовь", "Skryptonite — Это любовь"), ("Скриптонит Цепи", "Skryptonite, 104 — Цепи"),
+            ("Пачка сигарет", "Kino — Пачка сигарет"), ("Группа крови", "Kino — Группа крови"), ("Криптонит", "Ksenia Buzina — Криптонит"),
+            ("Время", "Max Korzh — Время"),
+        ] {
+            assert_eq!(pick(q, Kind::Any, &v[q]).unwrap().label, label, "{q}");
+        }
     }
     #[test] fn pick_skips_nulls() { let v = serde_json::json!({"tracks":{"items":[null]}}); assert!(pick("что угодно", Kind::Any, &v).is_none()); }
 }

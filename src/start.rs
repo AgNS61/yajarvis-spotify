@@ -10,6 +10,8 @@ use std::time::Duration;
 pub const MAX_RECHECK: Duration = Duration::from_secs(6);
 /// Моменты сверки перемешивания (от Play): Spotify может вернуть прежнее позже.
 pub const RECHECKS: [Duration; 3] = [Duration::from_millis(1000), Duration::from_millis(2500), Duration::from_millis(5000)];
+/// Soloist меняет режим не сразу: Play следом за Shuffle ещё идёт в прежнем.
+const SETTLE: Duration = Duration::from_secs(1);
 
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -41,8 +43,16 @@ pub async fn run_start_with(
     want_shuffle: Option<bool>,
     checks: &[Duration],
 ) -> Result<(), String> {
+    // Артиста включают ради популярных треков: случайный первый трек надо переиграть.
+    let artist = ops.iter().find(|o| matches!(o, Op::Play(Some(u)) if u.starts_with("spotify:artist:"))).cloned();
+    let mut settle = false;
     for op in ops {
         let is_play = matches!(op, Op::Play(_));
+        if let Op::Shuffle(on) = op {
+            settle = p.now().await.is_some_and(|s| s.shuffle != on);
+        } else if is_play && settle {
+            tokio::time::sleep(SETTLE).await;
+        }
         if let Err(e) = p.cmd(op).await {
             if is_play {
                 return Err(e);
@@ -68,6 +78,13 @@ pub async fn run_start_with(
                         let _ = p.cmd(Op::Shuffle(want)).await;
                         if want && first {
                             let _ = p.cmd(Op::Next).await;
+                        }
+                        if let (false, true, Some(play)) = (want, first, &artist) {
+                            tokio::time::sleep(SETTLE).await;
+                            // Пока ждали, могли попросить другое или позвать ассистента: тогда не мешаем.
+                            if p.now().await.is_some_and(|n| n.uri == s.uri && n.status == "playing") {
+                                let _ = p.cmd(play.clone()).await;
+                            }
                         }
                         first = false;
                     }

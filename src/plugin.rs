@@ -808,6 +808,8 @@ fn spawn_queue(cache: Arc<Cache>, pausing: Arc<Mutex<Option<Pausing>>>) -> tokio
 
 impl Plan {
     fn new(uri: String, label: String, shuffle: Option<bool>) -> Plan {
+        // Страница артиста начинается с популярных треков, но только по порядку.
+        let shuffle = shuffle.or_else(|| uri.starts_with("spotify:artist:").then_some(false));
         let mut ops = Vec::new();
         if let Some(on) = shuffle {
             ops.push(Op::Shuffle(on));

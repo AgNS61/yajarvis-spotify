@@ -224,6 +224,22 @@ async fn play_liked_turns_shuffle_off_and_returns_track() {
     p.finish().await;
 }
 
+/// Лог 25.12: перемешивание оставалось от лайков, и вместо популярного у артиста играли
+/// акапеллы и концертные записи. Без него Spotify начинает с «Популярных треков».
+#[tokio::test(flavor = "current_thread")]
+async fn artist_starts_with_popular_songs() {
+    let mut p = harness::start("artist", None).await;
+    p.music("play_id", json!({"id": "spotify:artist:xyz", "title": "Кино"})).await;
+    assert_eq!(p.log(), ["shuffle off", "play spotify:artist:xyz"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn track_keeps_the_shuffle_mode() {
+    let mut p = harness::start("trackmode", None).await;
+    p.music("play_id", json!({"id": "spotify:track:xyz", "title": "Кукушка"})).await;
+    assert_eq!(p.log(), ["play spotify:track:xyz"]);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn play_liked_shuffle_turns_shuffle_on() {
     let mut p = harness::start("likedsh", None).await;

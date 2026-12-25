@@ -53,6 +53,8 @@ const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
 const LEVEL_WAIT: Duration = Duration::from_secs(1);
 /// Дольше не ждём конца речи: музыка важнее, чем ошибка в догадке.
 const SPEECH_MAX: Duration = Duration::from_secs(30);
+/// То же, когда ядро сообщило о начале разговора, а о конце ещё нет.
+const DIALOG_MAX: Duration = Duration::from_secs(120);
 /// Пока Джарвис говорит, ядро убавляет музыку до 0,22 её громкости, но не громче 0,18.
 const DUCK_MAX: f64 = 0.18;
 const DUCK_SHARE: f64 = 0.3;
@@ -150,6 +152,8 @@ struct Flags {
     /// Музыка включится, когда Джарвис договорит: номер ожидания. Новая команда его отменяет.
     held: Option<u64>,
     holds: u64,
+    /// Паузу на время разговора поставил сам плагин: ядро о Spotify не знает. После вернуть музыку.
+    borrowed: bool,
     /// Последняя просьба перемешать.
     shuffle_asked: Option<(Instant, bool)>,
 }
@@ -160,6 +164,8 @@ struct Flags {
 struct Level {
     /// `None` — неизвестно: ядро шлёт громкость, только пока считает, что музыка играет.
     talking: Option<bool>,
+    /// Идёт разговор: событие о начале было, о конце ещё нет.
+    dialog: bool,
     last: f64,
     /// Громкость без приглушения; 0 — ещё не знаем.
     full: f64,
@@ -173,6 +179,11 @@ impl Level {
         }
         self.last = v;
         self.talking = Some(talking);
+    }
+
+    /// Занят ли динамик голосом. `None` — неизвестно.
+    fn busy(&self) -> Option<bool> {
+        if self.dialog { Some(true) } else { self.talking }
     }
 }
 
@@ -307,6 +318,7 @@ impl Shared {
             let mut f = self.flags.lock().unwrap();
             f.stopped = None;
             f.paused = false;
+            f.borrowed = false;
             f.starting = Some(Starting { label: plan.label.clone(), uri: plan.uri.clone(), at: Instant::now(), patience: STARTING_FOR });
         }
         *self.pausing.lock().unwrap() = None;
@@ -355,7 +367,7 @@ impl Shared {
     /// Начать ожидание, пока Джарвис договорит. `None` — он молчит, можно играть сразу.
     fn hold(&self) -> Option<(u64, tokio::sync::watch::Receiver<Level>)> {
         let rx = self.level.subscribe();
-        let silent = rx.borrow().talking == Some(false);
+        let silent = rx.borrow().busy() == Some(false);
         let mut f = self.flags.lock().unwrap();
         f.holds += 1;
         f.held = (!silent).then_some(f.holds);
@@ -366,13 +378,24 @@ impl Shared {
     async fn quiet(&self, id: u64, mut rx: tokio::sync::watch::Receiver<Level>) -> bool {
         let began = Instant::now();
         loop {
-            let talking = rx.borrow_and_update().talking;
+            let (talking, dialog) = {
+                let l = rx.borrow_and_update();
+                (l.busy(), l.dialog)
+            };
             if talking == Some(false) || self.flags.lock().unwrap().held != Some(id) {
                 break;
             }
-            let limit = if talking.is_some() { SPEECH_MAX } else { LEVEL_WAIT };
+            let limit = if dialog {
+                DIALOG_MAX
+            } else if talking.is_some() {
+                SPEECH_MAX
+            } else {
+                LEVEL_WAIT
+            };
             if tokio::time::timeout(limit.saturating_sub(began.elapsed()), rx.changed()).await.is_err() {
-                if talking.is_some() {
+                if dialog {
+                    self.level.send_modify(|l| l.dialog = false);
+                } else if talking.is_some() {
                     // Так долго не говорят: это обычная громкость, просто маленькая.
                     self.level.send_modify(|l| (l.full, l.talking) = (l.last, Some(false)));
                 }
@@ -400,6 +423,7 @@ impl Shared {
             let mut f = self.flags.lock().unwrap();
             f.paused = false;
             f.stopped = None;
+            f.borrowed = false;
         }
         let send = |me: &Shared, ops: Vec<Op>| {
             for op in ops {
@@ -514,6 +538,7 @@ impl Shared {
                 f.paused = true;
                 f.starting = None;
                 f.held = None;
+                f.borrowed = false;
             }
             _ => {}
         }
@@ -756,6 +781,7 @@ impl Shared {
                     f.stopped = Some(Instant::now());
                     f.starting = None;
                     f.held = None;
+                    f.borrowed = false;
                 }
                 // Источник уже сменился: молчащий Soloist — не ошибка.
                 if let Err(e) = self.transport(Op::Pause).await {
@@ -779,6 +805,55 @@ impl Shared {
         out.map(Done::Value)
     }
 
+    /// Событие разговора от ядра.
+    fn dialog(&self, kind: &str) {
+        match kind {
+            "dialog.ended" => {
+                self.level.send_modify(|l| l.dialog = false);
+                let back = {
+                    let mut f = self.flags.lock().unwrap();
+                    let back = std::mem::take(&mut f.borrowed);
+                    if back {
+                        f.paused = false;
+                    }
+                    back
+                };
+                if back {
+                    self.assume("playing");
+                    let _ = self.queue.send((self.ctx.soloist.clone(), Op::Resume));
+                }
+            }
+            "dialog.listening" | "dialog.thinking" | "dialog.speaking_start" => {
+                let began = self.level.send_if_modified(|l| !std::mem::replace(&mut l.dialog, true));
+                if began && !self.core_follows() {
+                    let me = self.clone();
+                    tokio::spawn(async move { me.borrow_speaker().await });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// После перезапуска ядро не знает, что играет Spotify, и не ставит его на паузу под разговор.
+    /// Soloist занимает динамик целиком, и голоса не было бы совсем.
+    async fn borrow_speaker(&self) {
+        let playing = self.seen_within(Duration::ZERO).await.sp.is_some_and(|sp| sp.status == "playing");
+        if !playing || !self.level.borrow().dialog {
+            return;
+        }
+        {
+            let mut f = self.flags.lock().unwrap();
+            if f.held.is_some() || f.stopped.is_some() || f.paused {
+                return;
+            }
+            f.borrowed = true;
+            f.paused = true;
+        }
+        eprintln!("spotify-плагин: ядро не следит за Spotify, ставлю паузу на время разговора");
+        self.assume("paused");
+        let _ = self.queue.send((self.ctx.soloist.clone(), Op::Pause));
+    }
+
     /// Следит ли ядро за Spotify сейчас.
     fn core_follows(&self) -> bool {
         self.polled.lock().unwrap().is_some_and(|at| at.elapsed() < CORE_FOLLOWS_FOR)
@@ -791,6 +866,9 @@ impl Shared {
             return None;
         }
         let mut sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
+        if self.flags.lock().unwrap().borrowed {
+            sp.status = "playing".into();
+        }
         let wanted = if c == Control::Resume { "paused" } else { "playing" };
         if sp.status != wanted {
             return None;
@@ -814,7 +892,11 @@ impl Shared {
             }
             Control::What => state["status"].as_str().unwrap_or("").to_string(),
             Control::Pause => {
-                self.flags.lock().unwrap().paused = true;
+                {
+                    let mut f = self.flags.lock().unwrap();
+                    f.paused = true;
+                    f.borrowed = false;
+                }
                 let _ = self.queue.send((soloist, Op::Pause));
                 "Пауза.".into()
             }
@@ -823,11 +905,11 @@ impl Shared {
                 "Продолжаю.".into()
             }
             Control::Next => {
-                let _ = self.queue.send((soloist, Op::Next));
+                self.skip(Op::Next).await.ok()?;
                 "Переключаю.".into()
             }
             Control::Prev => {
-                let _ = self.queue.send((soloist, Op::Prev));
+                self.skip(Op::Prev).await.ok()?;
                 "Назад.".into()
             }
         };
@@ -863,7 +945,11 @@ impl Shared {
         if let Some(c) = music::control(&text) {
             return self.control(c).await;
         }
-        match music::phrase(&text)? {
+        let Some(phrase) = music::phrase(&text) else {
+            // Иначе ядро может принять «включи … вперемешку» за сценарий Алисы и оборвать ответ.
+            return music::shuffles_named(&text).then(|| json!({"passthrough": true}));
+        };
+        match phrase {
             Phrase::Shuffle(on) => {
                 let answer = self.shuffle(on).await?;
                 Some(json!({"handled": true, "answer": answer}))
@@ -1097,6 +1183,9 @@ impl Plugin for SpotifyPlugin {
         // Сразу, а не в очереди ответов: порядок громкостей важен.
         if method == "volume" && let Some(v) = params["v"].as_f64() {
             sh.level.send_modify(|l| l.hear(v));
+        }
+        if method == "event" {
+            sh.dialog(params["type"].as_str().unwrap_or(""));
         }
         let login = self.login.clone();
         let action = params.get("action").and_then(Value::as_str).unwrap_or("").to_string();

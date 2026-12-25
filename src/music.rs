@@ -290,6 +290,11 @@ pub fn control(text: &str) -> Option<Control> {
     CONTROLS.iter().find(|(words, _)| words.contains(&text)).map(|(_, c)| *c)
 }
 
+/// «Включи Моргенштерна вперемешку»: музыку назвали, найдёт и включит её модель.
+pub fn shuffles_named(text: &str) -> bool {
+    text.split_whitespace().any(|w| PLAY_VERBS.contains(&w)) && SHUFFLE_MARKERS.iter().any(|m| text.contains(m))
+}
+
 /// Разбор нормализованной фразы (нижний регистр, ё→е, без знаков). `None` — не наша.
 pub fn phrase(text: &str) -> Option<Phrase> {
     if SHUFFLE_ON.contains(&text) {

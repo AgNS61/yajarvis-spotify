@@ -517,6 +517,85 @@ async fn waiting_music_is_cancelled_by_pause_and_stop() {
     }
 }
 
+/// Событие разговора, как его шлёт ядро.
+async fn dialog(p: &mut harness::Plug, kind: &str) {
+    p.call("event", json!({"type": format!("dialog.{kind}"), "ts": 1, "profile": "x", "engine": "gemini"})).await;
+}
+
+/// Разговор ещё идёт: музыка ждёт его конца, что бы ни говорила громкость.
+#[tokio::test(flavor = "current_thread")]
+async fn music_waits_for_the_end_of_the_dialog() {
+    let mut p = harness::start("dialogplay", None).await;
+    dialog(&mut p, "listening").await;
+    p.music("play_liked", json!({"shuffle": false})).await;
+    ms(1300).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    dialog(&mut p, "ended").await;
+    assert_eq!(p.wait_log(2).await, ["shuffle off", format!("play {LIKED}").as_str()]);
+    p.finish().await;
+}
+
+/// Лог 25.12, 05:11:37: после перезапуска ядро не знает, что играет Spotify, и паузу не ставит.
+/// Динамик занят, голоса нет. Паузу на время разговора ставит сам плагин.
+#[tokio::test(flavor = "current_thread")]
+async fn plugin_frees_the_speaker_when_the_core_lost_spotify() {
+    let mut p = harness::start("borrow", None).await;
+    p.playing();
+    dialog(&mut p, "listening").await;
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    dialog(&mut p, "speaking_start").await;
+    dialog(&mut p, "ended").await;
+    assert_eq!(p.wait_log(2).await, ["pause", "play"]);
+    p.finish().await;
+}
+
+/// Во время такой паузы просьбы человека важнее: «дальше», «пауза», другая музыка.
+#[tokio::test(flavor = "current_thread")]
+async fn requests_win_over_the_plugins_own_pause() {
+    for (what, sent) in [
+        ("дальше", vec!["next".to_string(), "play".into()]),
+        ("пауза", vec!["pause".into()]),
+        ("play_liked", vec!["shuffle off".into(), format!("play {LIKED}")]),
+    ] {
+        let mut p = harness::start(&format!("borrow{}", sent.len() + what.len()), None).await;
+        p.playing();
+        dialog(&mut p, "listening").await;
+        p.wait_log(1).await;
+        ms(200).await;
+        if what == "play_liked" {
+            p.music(what, json!({"shuffle": false})).await;
+        } else {
+            assert_eq!(p.call("command", json!(what)).await["handled"], true, "{what}");
+        }
+        dialog(&mut p, "ended").await;
+        assert_eq!(p.wait_log(1 + sent.len()).await[1..], sent, "{what}");
+        ms(400).await;
+        assert_eq!(p.log().len(), 1 + sent.len(), "{what}: {:?}", p.log());
+        p.finish().await;
+    }
+}
+
+/// Ядро следит за Spotify и ставит паузу само: второй не нужно.
+#[tokio::test(flavor = "current_thread")]
+async fn plugin_leaves_the_pause_to_the_core() {
+    let mut p = harness::start("noborrow", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    dialog(&mut p, "listening").await;
+    ms(500).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    p.finish().await;
+}
+
+/// Лог 25.12, 05:11:53: «включи моргенштерна вперемешку» ядро отдало Алисе и оборвало ответ.
+#[tokio::test(flavor = "current_thread")]
+async fn named_shuffle_request_goes_to_the_model() {
+    let mut p = harness::start("pass", None).await;
+    assert_eq!(p.call("command", json!("включи моргенштерна вперемешку")).await, json!({"passthrough": true}));
+    assert_eq!(p.call("command", json!("включи свет")).await, json!(null));
+    p.finish().await;
+}
+
 /// Ядро не сказало, говорит ли Джарвис: музыка всё равно включается.
 #[tokio::test(flavor = "current_thread")]
 async fn music_starts_when_the_core_sends_no_volume() {
@@ -772,7 +851,7 @@ fn settings_json_is_valid_manifest() {
         assert_eq!(m[k], v, "{k}");
     }
     assert_eq!(m["api"], 1);
-    assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools"]));
+    assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools", "events"]));
     // Настраивать нечего: вход и ключи — в мастере, который открывает кнопка карточки.
     assert_eq!(m["settings"], json!([]));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();

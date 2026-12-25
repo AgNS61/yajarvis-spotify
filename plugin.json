@@ -11,7 +11,8 @@
   "provides": [
     "music",
     "commands",
-    "tools"
+    "tools",
+    "events"
   ],
   "main": "spotify-plugin",
   "min_core": "0.11.0",

@@ -228,3 +228,13 @@ async fn shuffle_is_not_judged_by_a_stale_state() {
         assert_eq!(s.ops(), [Op::Shuffle(true), Op::Play(Some("c".into()))]);
     }
 }
+
+/// Музыку поставили на паузу, чтобы ответить: `next` включил бы её поверх голоса.
+#[tokio::test(flavor = "current_thread")]
+async fn shuffle_correction_does_not_wake_paused_music() {
+    let s = Stub::new("paused");
+    let p = Arc::new(ShuffleStub { inner: s.clone(), after_play: false });
+    run_start(p, vec![Op::Shuffle(true), Op::Play(Some("c".into()))], Some(true)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(s.ops()[2..], [Op::Shuffle(true)]);
+}

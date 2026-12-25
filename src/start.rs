@@ -96,7 +96,8 @@ pub async fn run_start_with(
                 if s.shuffle != want {
                     good = 0;
                     let _ = p.cmd(Op::Shuffle(want)).await;
-                    if want && first {
+                    // На паузе трек не переключаем: Soloist заиграл бы поверх голоса ассистента.
+                    if want && first && s.status != "paused" {
                         let _ = p.cmd(Op::Next).await;
                     }
                     if !want && first && artist.is_some() {

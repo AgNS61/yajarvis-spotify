@@ -43,6 +43,9 @@ mod harness {
         stdin: tokio::process::ChildStdin,
         stdout: tokio::process::ChildStdout,
         pub tools: Value,
+        /// Джарвис говорит: ядро приглушает музыку.
+        pub talking: bool,
+        level: Option<f64>,
     }
 
     /// Заглушка Soloist: control.sh пишет аргументы в `log`, `soloist ctl … now --json` печатает `now.json`.
@@ -106,7 +109,7 @@ mod harness {
         write_frame(&mut stdin, &json!({"method":"init","params":{"api":1,"info":{},"settings":settings}})).await.unwrap();
         let reply = read_frame(&mut stdout).await.unwrap();
         let tools = reply["result"]["tools"].clone();
-        Plug { root, solo, child, stdin, stdout, tools }
+        Plug { root, solo, child, stdin, stdout, tools, talking: false, level: None }
     }
 
     impl Plug {
@@ -115,7 +118,27 @@ mod harness {
             read_frame(&mut self.stdout).await.unwrap()["result"].clone()
         }
         pub async fn music(&mut self, op: &str, args: Value) -> Value {
-            self.call("music", json!({"op":op,"args":args})).await
+            let r = self.call("music", json!({"op":op,"args":args})).await;
+            self.follow(&r["state"]).await;
+            r
+        }
+        /// Как `volume_loop` ядра: громкость приходит, только пока музыка играет, и только новая.
+        async fn follow(&mut self, state: &Value) {
+            match state["playing"].as_bool() {
+                Some(true) => {
+                    let v = if self.talking { 0.115 } else { 0.5225 };
+                    if self.level.replace(v) != Some(v) {
+                        self.volume(v).await;
+                    }
+                }
+                Some(false) => self.level = None,
+                None => {}
+            }
+        }
+        /// Джарвис договорил.
+        pub async fn hush(&mut self) {
+            self.talking = false;
+            self.music("state", json!(null)).await;
         }
         pub async fn volume(&mut self, v: f64) {
             assert_eq!(self.call("volume", json!({"v":v})).await, json!(null));
@@ -240,7 +263,7 @@ async fn play_liked_turns_shuffle_off_and_returns_track() {
     assert_eq!(r["value"]["ID"], LIKED);
     assert_eq!(r["value"]["Title"], "Любимое");
     assert!(r.get("error").is_none(), "{r}");
-    assert_eq!(p.log(), ["shuffle off", format!("play {LIKED}").as_str()]);
+    assert_eq!(p.wait_log(2).await, ["shuffle off", format!("play {LIKED}").as_str()]);
     p.finish().await;
 }
 
@@ -250,21 +273,21 @@ async fn play_liked_turns_shuffle_off_and_returns_track() {
 async fn artist_starts_with_popular_songs() {
     let mut p = harness::start("artist", None).await;
     p.music("play_id", json!({"id": "spotify:artist:xyz", "title": "Кино"})).await;
-    assert_eq!(p.log(), ["shuffle off", "play spotify:artist:xyz"]);
+    assert_eq!(p.wait_log(2).await, ["shuffle off", "play spotify:artist:xyz"]);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn track_keeps_the_shuffle_mode() {
     let mut p = harness::start("trackmode", None).await;
     p.music("play_id", json!({"id": "spotify:track:xyz", "title": "Кукушка"})).await;
-    assert_eq!(p.log(), ["play spotify:track:xyz"]);
+    assert_eq!(p.wait_log(1).await, ["play spotify:track:xyz"]);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn play_liked_shuffle_turns_shuffle_on() {
     let mut p = harness::start("likedsh", None).await;
     p.music("play_liked", json!({"shuffle": true})).await;
-    assert_eq!(p.log(), ["shuffle on", format!("play {LIKED}").as_str()]);
+    assert_eq!(p.wait_log(2).await, ["shuffle on", format!("play {LIKED}").as_str()]);
     p.finish().await;
 }
 
@@ -435,6 +458,93 @@ async fn next_while_playing_sends_only_next() {
     ms(300).await;
     assert_eq!(p.log(), ["next"]);
     p.finish().await;
+}
+
+/// Лог 25.12: Джарвис замолкал на полуслове. Soloist занимает динамик целиком, поэтому музыка
+/// начинается, только когда Джарвис договорил.
+#[tokio::test(flavor = "current_thread")]
+async fn music_waits_until_the_assistant_has_finished_speaking() {
+    for (op, args, sent) in [
+        ("play_liked", json!({"shuffle": false}), vec!["shuffle off".to_string(), format!("play {LIKED}")]),
+        ("resume", json!(null), vec!["play".to_string()]),
+        ("next", json!(null), vec!["next".to_string(), "play".to_string()]),
+    ] {
+        let mut p = harness::start(&format!("speak{op}"), None).await;
+        p.playing();
+        p.music("state", json!(null)).await;
+        p.talking = true;
+        p.music("pause", json!(null)).await;
+        p.wait_log(1).await;
+        let r = p.music(op, args).await;
+        assert_eq!(r["state"]["playing"], true, "{op}: {r}");
+        for _ in 0..6 {
+            ms(300).await;
+            let st = p.music("state", json!(null)).await["state"].clone();
+            assert_eq!(st["playing"], true, "{op}: ядро должно следить за Spotify: {st}");
+        }
+        assert_eq!(p.log(), ["pause"], "{op}: музыка заиграла поверх голоса");
+        p.hush().await;
+        assert_eq!(p.wait_log(1 + sent.len()).await[1..], sent, "{op}");
+        p.finish().await;
+    }
+}
+
+/// То же, когда до просьбы ничего не играло: о разговоре ядро сообщает уже после ответа на неё.
+#[tokio::test(flavor = "current_thread")]
+async fn first_song_waits_for_the_assistant_too() {
+    let mut p = harness::start("speakfirst", None).await;
+    p.talking = true;
+    p.music("play_liked", json!({"shuffle": false})).await;
+    ms(1500).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    p.hush().await;
+    assert_eq!(p.wait_log(2).await, ["shuffle off", format!("play {LIKED}").as_str()]);
+    p.finish().await;
+}
+
+/// «Стоп» или «пауза», пока музыка ждёт: она уже не начнётся.
+#[tokio::test(flavor = "current_thread")]
+async fn waiting_music_is_cancelled_by_pause_and_stop() {
+    for op in ["pause", "stop"] {
+        let mut p = harness::start(&format!("speak-{op}"), None).await;
+        p.talking = true;
+        p.music("play_liked", json!({"shuffle": false})).await;
+        p.music(op, json!(null)).await;
+        p.hush().await;
+        ms(1500).await;
+        assert!(p.log().iter().all(|l| l == "pause"), "{op}: {:?}", p.log());
+        p.finish().await;
+    }
+}
+
+/// Ядро не сказало, говорит ли Джарвис: музыка всё равно включается.
+#[tokio::test(flavor = "current_thread")]
+async fn music_starts_when_the_core_sends_no_volume() {
+    let mut p = harness::start("novolume", None).await;
+    p.call("music", json!({"op": "play_liked", "args": {"shuffle": false}})).await;
+    assert_eq!(p.wait_log(2).await.len(), 2);
+    p.finish().await;
+}
+
+/// «Включи Моргенштерна вперемешку»: модель зовёт перемешивание и музыку вместе, в любом порядке.
+#[tokio::test(flavor = "current_thread")]
+async fn shuffle_asked_together_with_music_applies_to_it() {
+    let shuffle = json!({"name": "spotify_shuffle", "arguments": {"on": true}});
+    let artist = json!({"id": "spotify:artist:abc", "title": "Артист"});
+    for first in [true, false] {
+        let mut p = harness::start(&format!("both{first}"), None).await;
+        p.talking = true;
+        if first {
+            p.call("tool", shuffle.clone()).await;
+        }
+        p.music("play_id", artist.clone()).await;
+        if !first {
+            p.call("tool", shuffle.clone()).await;
+        }
+        p.hush().await;
+        assert_eq!(p.wait_log(2).await[..2], ["shuffle on", "play spotify:artist:abc"], "сначала перемешать: {first}");
+        p.finish().await;
+    }
 }
 
 /// Паузу под разговор ставит ядро: громкость сама по себе Soloist не останавливает.
@@ -728,13 +838,17 @@ async fn play_late_soloist_is_still_starting() {
     p.finish().await;
 }
 
-/// Настоящий сбой `play` (не таймаут Soloist) — по-прежнему ошибка.
+/// Настоящий сбой `play` (не таймаут Soloist): ядро не считает, что музыка играет.
 #[tokio::test(flavor = "current_thread")]
-async fn play_failure_is_still_an_error() {
+async fn failed_play_is_not_reported_as_playing() {
     let mut p = harness::start("failplay", None).await;
     play_exits(&p.solo, 1);
     let r = p.music("play_liked", json!({"shuffle": false})).await;
-    assert!(r["error"].as_str().is_some_and(|e| e.contains("не удалась")), "{r}");
+    assert_eq!(r["state"]["playing"], true, "{r}");
+    p.wait_log(2).await;
+    ms(300).await;
+    let st = p.music("state", json!(null)).await["state"].clone();
+    assert_eq!(st["playing"], false, "{st}");
     p.finish().await;
 }
 
@@ -745,7 +859,7 @@ async fn play_query_for_liked_plays_liked_songs() {
     let r = p.music("play", json!({"query": "моё любимое"})).await;
     assert!(r.get("error").is_none(), "{r}");
     assert_eq!(r["value"]["ID"], LIKED);
-    assert_eq!(p.log(), ["shuffle off", format!("play {LIKED}").as_str()]);
+    assert_eq!(p.wait_log(2).await, ["shuffle off", format!("play {LIKED}").as_str()]);
     p.finish().await;
 }
 

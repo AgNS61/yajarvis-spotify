@@ -199,6 +199,9 @@ const LIKED_KEYS: &[&str] = &["любим", "лайк", "понравивш"];
 const SHUFFLE_MARKERS: &[&str] = &["в случайном порядке", "вперемешку"];
 const PLAY_VERBS: &[&str] = &["включи", "включай", "поставь", "запусти", "сыграй", "вруби"];
 
+/// «Я просил на спотифае» — упрёк, а не название. Без глагола запуска оставляем его модели.
+const REPROACH: &[&str] = &["просил", "просила", "говорил", "говорила", "сказал", "сказала", "хотел", "хотела", "почему"];
+
 /// Фраза без слов о перемешивании.
 fn strip_shuffle(text: &str) -> String {
     let mut t = format!(" {text} ");
@@ -294,6 +297,8 @@ pub fn phrase(text: &str) -> Option<Phrase> {
     // «сделай громкость шесть и включи …»: просьба — после последнего глагола запуска.
     if let Some(i) = words.iter().rposition(|w| PLAY_VERBS.contains(w)) {
         words.drain(..=i);
+    } else if words.iter().any(|w| REPROACH.contains(w)) {
+        return None;
     }
     while words.first().is_some_and(|w| VERBS.contains(w)) {
         words.remove(0);
@@ -528,6 +533,8 @@ mod tests {
     fn phrase_ignores_other_text() {
         assert_eq!(phrase("включи кино"), None);
         assert_eq!(phrase("включи в спотифай"), None);
+        assert_eq!(phrase("я просил на spotify"), None);
+        assert_eq!(phrase("я просил включи кино в спотифай"), play(Want::Find(Kind::Any), "кино"));
         assert_eq!(phrase("какая погода в москве"), None);
         assert_eq!(phrase("спотифай"), None);
     }

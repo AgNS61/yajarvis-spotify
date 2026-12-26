@@ -47,6 +47,8 @@ mod harness {
         next: u64,
         /// Звук, который плагин отдал ядру.
         pub pcm: Vec<Value>,
+        /// Состояния, о которых плагин сообщил сам.
+        pub states: Vec<Value>,
     }
 
     /// Заглушка Soloist: control.sh пишет аргументы в `log`, `soloist ctl … now --json` печатает `now.json`.
@@ -110,7 +112,7 @@ mod harness {
         write_frame(&mut stdin, &json!({"id":0,"method":"init","params":{"api":2,"info":{},"settings":settings}})).await.unwrap();
         let reply = read_frame(&mut stdout).await.unwrap();
         let tools = reply["result"]["tools"].clone();
-        Plug { root, solo, child, stdin, stdout, tools, next: 0, pcm: vec![] }
+        Plug { root, solo, child, stdin, stdout, tools, next: 0, pcm: vec![], states: vec![] }
     }
 
     impl Plug {
@@ -121,7 +123,8 @@ mod harness {
                 let mut frame = read_frame(&mut self.stdout).await.unwrap();
                 // Плагин тоже зовёт ядро: `music.pcm` здесь играет «сам», как без колонки.
                 if frame["method"].is_string() {
-                    self.pcm.push(frame["params"].take());
+                    let kept = if frame["method"] == "music.state" { &mut self.states } else { &mut self.pcm };
+                    kept.push(frame["params"].take());
                     write_frame(&mut self.stdin, &json!({"id":frame["id"],"result":null})).await.unwrap();
                 } else if frame["id"] == self.next {
                     return frame["result"].take();
@@ -650,7 +653,7 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(m["settings"], json!([]));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
-    assert_eq!(m["version"], "0.4.0");
+    assert_eq!(m["version"], "0.4.1");
     let d = m["description"].as_str().unwrap();
     assert!(!d.contains("8899"), "{d}");
     assert!(d.chars().count() < 260, "описание длинное: {}", d.chars().count());
@@ -784,6 +787,15 @@ async fn sound_through_the_core_is_ducked_instead_of_paused() {
         st = p.music("state", json!(null)).await["state"].clone();
     }
     assert!(p.pcm.iter().any(|c| c["first"] == true && !c["pcm"].as_str().unwrap().is_empty()));
+    // Пока ядро следит за Spotify, напоминать не о чем. Потеряло — плагин сообщает сам.
+    assert!(p.states.is_empty(), "{:?}", p.states);
+    let t = std::time::Instant::now();
+    while p.states.is_empty() {
+        assert!(t.elapsed().as_secs() < 12, "ядро так и не узнало, что музыка играет");
+        ms(200).await;
+        p.call("command", json!("какая погода")).await;
+    }
+    assert_eq!((p.states[0]["playing"].clone(), p.states[0]["active"].clone()), (json!(true), json!(true)));
     // Пауза человека по-прежнему останавливает музыку.
     let st = p.music("pause", json!(null)).await["state"].clone();
     assert_eq!((st["paused"].clone(), st["pcm_released"].clone()), (json!(true), json!(null)), "{st}");

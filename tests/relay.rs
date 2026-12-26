@@ -54,7 +54,8 @@ impl Rig {
 
 fn core(reply: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static) -> Core {
     let reply = Arc::new(reply);
-    Arc::new(move |params| {
+    Arc::new(move |method, params| {
+        assert_eq!(method, "music.pcm");
         let reply = reply.clone();
         Box::pin(async move { reply(&params) })
     })

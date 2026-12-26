@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Вызов `music.pcm` ядра. `Err` — ядро его не умеет: играем сами.
-pub type Core = Arc<dyn Fn(Value) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> + Send + Sync>;
+/// Вызов метода ядра: `music.pcm`, `music.state`. `Err` — ядро его не умеет или занято.
+pub type Core = Arc<dyn Fn(&'static str, Value) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> + Send + Sync>;
 
 /// Громкость в тишине, как у YouTube.
 pub const NORMAL: f32 = 0.95;
@@ -227,7 +227,7 @@ impl<'a> Output<'a> {
             return None;
         }
         let params = json!({"first": self.first, "pcm": B64.encode(pcm)});
-        let reply = (self.core)(params).await;
+        let reply = (self.core)("music.pcm", params).await;
         self.first = false;
         let reply = match reply {
             Ok(reply) => reply,

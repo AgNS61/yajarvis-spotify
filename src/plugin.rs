@@ -42,6 +42,8 @@ const STALE_AFTER: Duration = Duration::from_secs(5);
 const HOLD_LAST: Duration = Duration::from_secs(15);
 /// Ядро спрашивает `state` активного источника раз в секунду; дольше тишины — оно не следит за нами.
 const CORE_FOLLOWS_FOR: Duration = Duration::from_secs(4);
+/// Как часто проверяем, не потеряло ли ядро Spotify, который снова играет.
+const REMIND_EVERY: Duration = Duration::from_secs(2);
 /// После «стоп» столько ждём, пока пауза дойдёт до Soloist, прежде чем верить его «играет».
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Дольше этого не держим голос Джарвиса: ядро ждёт паузу 1,4 с, а без подтверждения потом не вернёт музыку.
@@ -844,6 +846,25 @@ fn keys_changed(state: &Mutex<Shared>, settings: &Map<String, Value>) {
     web::reset_tokens();
 }
 
+/// Ядро снимает Spotify с активных по первому «не играет», например в долгой паузе между треками, и само
+/// о нём больше не спрашивает. Слышим, что он снова играет, — сообщаем.
+fn spawn_watch(state: Arc<Mutex<Shared>>, core: relay::Core) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(REMIND_EVERY).await;
+            let sh = state.lock().unwrap().clone();
+            if sh.core_follows() || !sh.relay.as_ref().is_some_and(relay::Volume::live) {
+                continue;
+            }
+            sh.seen_within(Duration::ZERO).await;
+            let st = sh.remote();
+            if st["playing"] == true && core("music.state", st).await.is_ok() {
+                eprintln!("spotify-плагин: ядру: Spotify снова играет");
+            }
+        }
+    })
+}
+
 /// Ретранслятор, если он настроен: команды входа и выхода. Тесты подменяют их через env.
 fn relay_setup(settings: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>)> {
     let split = |cmd: String| cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
@@ -857,6 +878,7 @@ fn relay_setup(settings: &Map<String, Value>) -> Option<(Vec<String>, Vec<String
 pub struct SpotifyPlugin {
     state: Arc<Mutex<Shared>>,
     relay: Option<tokio::task::JoinHandle<()>>,
+    watch: Option<tokio::task::JoinHandle<()>>,
     login: Arc<Login>,
     server: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -868,7 +890,7 @@ impl SpotifyPlugin {
             Some((capture, aplay)) => {
                 let volume = relay::Volume::default();
                 eprintln!("spotify-плагин: звук Spotify идёт через ядро");
-                (Some(volume.clone()), Some(relay::spawn(capture, volume, aplay, core)))
+                (Some(volume.clone()), Some(relay::spawn(capture, volume, aplay, core.clone())))
             }
             None => (None, None),
         };
@@ -888,7 +910,8 @@ impl SpotifyPlugin {
         let st = state.clone();
         let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        let p = SpotifyPlugin { state, relay, login, server: Mutex::new(None) };
+        let watch = relay.is_some().then(|| spawn_watch(state.clone(), core));
+        let p = SpotifyPlugin { state, relay, watch, login, server: Mutex::new(None) };
         p.apply(settings, true);
         p
     }
@@ -1011,7 +1034,7 @@ impl Plugin for SpotifyPlugin {
     }
 
     fn stop(&self) {
-        if let Some(h) = &self.relay {
+        for h in self.relay.iter().chain(&self.watch) {
             h.abort();
         }
         if let Some(h) = self.server.lock().unwrap().take() {
@@ -1037,7 +1060,7 @@ mod tests {
     async fn another_login_starts_with_an_empty_library() {
         let mut settings = Map::new();
         settings.insert("soloist_dir".into(), "/nonexistent-soloist".into());
-        let p = SpotifyPlugin::new(&settings, Arc::new(|_| Box::pin(async { Err("недоступен".into()) })));
+        let p = SpotifyPlugin::new(&settings, Arc::new(|_, _| Box::pin(async { Err("недоступен".into()) })));
         let old = p.shared();
         old.shelf.lock().unwrap().set_library(json!({"playlists": [], "error": ""}));
         old.shelf.lock().unwrap().set_liked(vec![json!({"ID": "spotify:track:a"})]);

@@ -52,6 +52,11 @@ const RELEASE_WAIT: Duration = Duration::from_secs(1);
 const STARTING_FOR: Duration = Duration::from_secs(8);
 /// Сколько ждать запуска, который Soloist принял, но не подтвердил.
 const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
+/// Ядро ждёт инструмент 15 с и потом убивает плагин.
+const TOOL_BUDGET: Duration = Duration::from_secs(12);
+/// Дольше свои плейлисты перед запуском не ждём: ищем во всём Spotify.
+const OWN_BUDGET: Duration = Duration::from_secs(6);
+const PLAYLISTS_TOOL: &str = "spotify_playlists";
 const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
 const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
@@ -239,6 +244,9 @@ impl Shared {
             return Err(NO_KEYS.into());
         }
         let query = query.trim();
+        if want == Want::Find(Kind::Playlist) && let Some((uri, title)) = self.own_playlist(query).await {
+            return Ok(Plan::new(uri, title, None));
+        }
         let (uri, label, shuffle) = match want {
             Want::Find(kind) => match web::search(&c.keys, query, kind).await {
                 Ok(Some(p)) => (p.uri, p.label, None),
@@ -255,6 +263,13 @@ impl Shared {
             },
         };
         Ok(Plan::new(uri, label, shuffle))
+    }
+
+    /// Плейлист из медиатеки хозяина: он важнее чужого с тем же названием.
+    async fn own_playlist(&self, query: &str) -> Option<(String, String)> {
+        let library = tokio::time::timeout(OWN_BUDGET, self.library(false)).await.ok()?.ok()?;
+        let found = crate::pick::own(query, library["playlists"].as_array()?)?;
+        Some((found["ID"].as_str()?.to_string(), found["Title"].as_str()?.to_string()))
     }
 
     async fn start(&self, plan: Plan) -> Result<Plan, String> {
@@ -1015,6 +1030,13 @@ impl Plugin for SpotifyPlugin {
                     }
                     Ok(Value::Null)
                 }
+                "tool" if params["name"] == PLAYLISTS_TOOL => {
+                    eprintln!("spotify-плагин: ядро: {PLAYLISTS_TOOL}");
+                    match tokio::time::timeout(TOOL_BUDGET, sh.library(false)).await {
+                        Ok(library) => library.map(|v| json!(library::told(&v))),
+                        Err(_) => Err(fail("слишком долго")),
+                    }
+                }
                 "command" => {
                     let text = params.as_str().unwrap_or("");
                     let r = tokio::time::timeout(COMMAND_BUDGET, sh.command(text)).await.ok().flatten();
@@ -1026,7 +1048,14 @@ impl Plugin for SpotifyPlugin {
     }
 
     fn tools(&self) -> Vec<Value> {
-        Vec::new()
+        vec![json!({
+            "type": "function",
+            "name": PLAYLISTS_TOOL,
+            "description": "Плейлисты хозяина в Spotify: названия и число треков. Вызывай, когда спрашивают, какие у него плейлисты в Spotify, \
+                или просят включить свой плейлист, а точное название неясно. Вслух называй несколько, а не весь список. \
+                Чтобы включить, вызови play_music: query «плейлист <название из списка>», source «spotify».",
+            "parameters": {"type": "object", "properties": {}}
+        })]
     }
 
     fn configure(&self, settings: Map<String, Value>) {
@@ -1054,6 +1083,23 @@ mod tests {
         assert!(fresh(&shelf.library, false).is_none(), "после входа подсказка «войдите» не должна оставаться");
         shelf.set_library(json!({"playlists": [], "error": ""}));
         assert!(fresh(&shelf.library, false).is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn own_playlist_is_told_and_played_without_a_search() {
+        let mut settings = Map::new();
+        for (k, v) in [("soloist_dir", "/nonexistent-soloist"), ("client_id", "id"), ("client_secret", "secret"), ("refresh_token", "token")] {
+            settings.insert(k.into(), v.into());
+        }
+        let p = SpotifyPlugin::new(&settings, Arc::new(|_, _| Box::pin(async { Err("недоступен".into()) })));
+        let sh = p.shared();
+        assert!(sh.ctx.keys.has_user());
+        let rows = json!([{"ID": "spotify:playlist:p1", "Title": "В дорогу", "Count": "12"}]);
+        sh.shelf.lock().unwrap().set_library(json!({"playlists": rows, "error": ""}));
+        let told = p.request("tool", json!({"name": PLAYLISTS_TOOL, "arguments": {}})).await;
+        assert_eq!(told, Ok(json!("Плейлисты хозяина в Spotify, всего 1: «В дорогу» (треков: 12).")));
+        let plan = sh.plan(Want::Find(Kind::Playlist), "дорога").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((plan.uri.as_str(), plan.label.as_str()), ("spotify:playlist:p1", "В дорогу"));
     }
 
     #[tokio::test(flavor = "current_thread")]

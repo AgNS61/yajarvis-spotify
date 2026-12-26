@@ -75,6 +75,35 @@ fn score(words: &[String], hay: &str) -> f32 {
     plain_hits.max(tr_hits) as f32 / words.len() as f32
 }
 
+/// Слова, по которым плейлист узнают на слух: без «мой» и «плейлист», кириллица и латиница равны.
+fn own_words(text: &str) -> Vec<String> {
+    let mine = ["мой", "мои", "моего", "моем", "моих", "свой", "мою", "моя", "мое"];
+    query_words(text).iter().filter(|w| !mine.contains(&w.as_str())).map(|w| translit(w)).collect()
+}
+
+/// «Дорога» и «дорогу» — одно слово: отличаться может только окончание.
+fn same_word(a: &str, b: &str) -> bool {
+    let common = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let tail = a.chars().count().max(b.chars().count()) - common;
+    tail == 0 || (common >= 3 && tail <= 1) || (common >= 4 && tail <= 2)
+}
+
+/// Плейлист хозяина, который назвали голосом: точное название, иначе самое короткое со всеми словами запроса.
+pub fn own<'a>(query: &str, playlists: &'a [Value]) -> Option<&'a Value> {
+    let full = norm(query);
+    if let Some(p) = playlists.iter().find(|p| !full.is_empty() && norm(s(p, "/Title")) == full) {
+        return Some(p);
+    }
+    let words = own_words(query);
+    if words.is_empty() {
+        return None;
+    }
+    let rows: Vec<_> = playlists.iter().map(|p| (p, own_words(s(p, "/Title")))).collect();
+    let all_heard = |title: &[String]| words.iter().all(|w| title.iter().any(|t| same_word(w, t)));
+    let exact = rows.iter().find(|(_, title)| *title == words);
+    exact.or_else(|| rows.iter().filter(|(_, title)| all_heard(title)).min_by_key(|(_, title)| title.len())).map(|(p, _)| *p)
+}
+
 fn s<'a>(v: &'a Value, path: &str) -> &'a str {
     v.pointer(path).and_then(Value::as_str).unwrap_or("")
 }
@@ -172,6 +201,23 @@ fn fixture(name: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_playlist_is_recognised_by_ear() {
+        let rows: Vec<Value> = ["Рок 90-х", "Рок", "В дорогу", "Chill Vibes", "Мой рок", "Срок годности"]
+            .iter().map(|t| serde_json::json!({"Title": t})).collect();
+        let heard = |q: &str| own(q, &rows).map(|p| s(p, "/Title"));
+        assert_eq!(heard("рок"), Some("Рок"));
+        assert_eq!(heard("плейлист мой рок"), Some("Рок"));
+        assert_eq!(heard("мой рок"), Some("Мой рок"));
+        assert_eq!(heard("рок 90 х"), Some("Рок 90-х"));
+        assert_eq!(heard("дорога"), Some("В дорогу"));
+        assert_eq!(heard("чилл"), Some("Chill Vibes"));
+        assert_eq!(heard("рок для бега"), None, "чужое название ищем во всём Spotify");
+        assert_eq!(heard("мой плейлист"), None);
+        assert_eq!(heard(""), None);
+    }
+
     #[test] fn pick_artist_for_band_name() { let v = fixture("search_kino.json"); assert!(pick("кино", Kind::Any, &v).unwrap().uri.starts_with("spotify:artist:")); }
     #[test] fn pick_rejects_video_like_query() { let v = fixture("search_obzor.json"); assert!(pick("обзор айфона 17", Kind::Any, &v).is_none()); }
     #[test] fn pick_podcast_show() { let v = fixture("search_podcast.json"); assert!(pick("Lex Fridman Podcast", Kind::Podcast, &v).unwrap().uri.starts_with("spotify:show:")); }

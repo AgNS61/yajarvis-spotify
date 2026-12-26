@@ -158,6 +158,27 @@ pub async fn search(keys: &Keys, base: &Base, query: &str) -> Result<Vec<Value>,
     web::app_get(keys, base, url).await.map(|v| search_items(&v))
 }
 
+/// Больше названий модели не отдаём: список и так длинный.
+const TOLD: usize = 150;
+
+/// Ответ Джарвису, какие плейлисты есть у хозяина.
+pub fn told(library: &Value) -> String {
+    let rows = library["playlists"].as_array().map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() {
+        let error = text(library, "/error");
+        return if error.is_empty() { "В Spotify у хозяина нет плейлистов.".into() } else { error.to_string() };
+    }
+    let row = |p: &Value| {
+        let title: String = text(p, "/Title").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+        let count = text(p, "/Count");
+        if count.is_empty() { format!("«{title}»") } else { format!("«{title}» (треков: {count})") }
+    };
+    let names: Vec<String> = rows.iter().take(TOLD).map(row).collect();
+    let more = rows.len().saturating_sub(TOLD);
+    let more = if more > 0 { format!(" И ещё {more}.") } else { String::new() };
+    format!("Плейлисты хозяина в Spotify, всего {}: {}.{more}", rows.len(), names.join(", "))
+}
+
 /// Ссылка на трек или список из панели, а не слова для поиска.
 pub fn is_uri(s: &str) -> bool {
     ["track", "album", "playlist", "artist", "episode", "show"].iter().any(|k| id_of(s, k).is_some())
@@ -209,6 +230,16 @@ mod tests {
             "tracks": {"items": [raw_track(1)]}, "albums": {"items": [{"uri": "spotify:album:a", "name": "a"}]}});
         let kinds: Vec<_> = search_items(&v).iter().map(|t| t["kind"].clone()).collect();
         assert_eq!(kinds, ["track", "album", "playlist"]);
+    }
+
+    #[test]
+    fn playlists_are_told_by_name() {
+        let v = json!({"playlists": [{"Title": "Рок", "Count": "12"}, {"Title": " В \n дорогу", "Count": ""}], "error": ""});
+        assert_eq!(told(&v), "Плейлисты хозяина в Spotify, всего 2: «Рок» (треков: 12), «В дорогу».");
+        assert_eq!(told(&json!({"playlists": [], "error": RELOGIN})), RELOGIN);
+        assert_eq!(told(&json!({"playlists": [], "error": ""})), "В Spotify у хозяина нет плейлистов.");
+        let many: Vec<_> = (0..TOLD + 5).map(|n| json!({"Title": n.to_string()})).collect();
+        assert!(told(&json!({"playlists": many})).ends_with("И ещё 5."));
     }
 
     #[test]

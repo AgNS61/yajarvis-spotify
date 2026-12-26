@@ -1,7 +1,7 @@
 {
   "id": "spotify",
   "name": "Spotify",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Spotify голосом и в «Плеере»: лайки, плейлисты, поиск, рекомендации. Играет на самой колонке через Soloist, нужен Spotify Premium.",
   "kind": "rust",
   "arch": "arm64",
@@ -10,10 +10,12 @@
   "icon": "music",
   "provides": [
     "music",
-    "commands"
+    "commands",
+    "tools"
   ],
   "permissions": [
-    "music.pcm"
+    "music.pcm",
+    "tools"
   ],
   "main": "spotify-plugin",
   "min_core": "0.11.3",

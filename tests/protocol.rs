@@ -19,7 +19,7 @@ async fn init_then_command_then_shutdown() {
     write_frame(&mut stdin, &json!({"id":1,"method":"init","params":{"api":2,"info":{},"settings":{"login_page":false}}})).await.unwrap();
     let reply = read_frame(&mut stdout).await.unwrap();
     assert_eq!(reply["result"]["api"], 2);
-    assert_eq!(reply["result"]["tools"], json!([]));
+    assert_eq!(reply["result"]["tools"][0]["name"], "spotify_playlists");
 
     write_frame(&mut stdin, &json!({"id":2,"method":"command","params":"привет"})).await.unwrap();
     assert_eq!(read_frame(&mut stdout).await.unwrap(), json!({"id":2,"result":null}));
@@ -177,9 +177,15 @@ async fn ms(n: u64) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn no_tools_any_more() {
-    let p = harness::start("tools", None).await;
-    assert_eq!(p.tools, json!([]));
+async fn only_tool_lists_the_playlists() {
+    let mut p = harness::start("tools", None).await;
+    let tools = p.tools.as_array().unwrap();
+    assert_eq!(tools.len(), 1, "музыку включает play_music ядра");
+    // Ядро молча отбрасывает инструменты другой формы.
+    assert_eq!((&tools[0]["type"], &tools[0]["name"]), (&json!("function"), &json!("spotify_playlists")));
+    assert!(tools[0]["parameters"].is_object());
+    let told = p.call("tool", json!({"name": "spotify_playlists", "arguments": {}})).await;
+    assert_eq!(told, json!("Чтобы видеть плейлисты, войдите в Spotify: Настройки → Плагины → Spotify → «Настроить Spotify»."));
     p.finish().await;
 }
 
@@ -647,13 +653,13 @@ fn settings_json_is_valid_manifest() {
         assert_eq!(m[k], v, "{k}");
     }
     assert_eq!(m["api"], 2);
-    assert_eq!(m["permissions"], json!(["music.pcm"]));
-    assert_eq!(m["provides"], serde_json::json!(["music", "commands"]));
+    assert_eq!(m["permissions"], json!(["music.pcm", "tools"]));
+    assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools"]));
     // Настраивать нечего: вход и ключи — в мастере, который открывает кнопка карточки.
     assert_eq!(m["settings"], json!([]));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
-    assert_eq!(m["version"], "0.4.1");
+    assert_eq!(m["version"], "0.4.2");
     let d = m["description"].as_str().unwrap();
     assert!(!d.contains("8899"), "{d}");
     assert!(d.chars().count() < 260, "описание длинное: {}", d.chars().count());

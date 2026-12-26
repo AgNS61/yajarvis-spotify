@@ -5,6 +5,7 @@ pub mod music;
 pub mod pick;
 pub mod setup;
 pub mod plugin;
+pub mod relay;
 pub mod soloist;
 pub mod start;
 pub mod web;

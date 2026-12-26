@@ -266,7 +266,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jarvis-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/newfpv/YaJarvis?tag=v0.10.18#a216619b3229e33d148c0b318193aab4b0c957f1"
+source = "git+https://github.com/newfpv/YaJarvis?tag=v0.11.7#3afeeed0eaf8e0d36cbf8d46964133c4bae3f087"
 dependencies = [
  "serde_json",
  "tokio",
@@ -491,8 +491,9 @@ dependencies = [
 
 [[package]]
 name = "spotify-plugin"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
+ "base64",
  "jarvis-plugin-sdk",
  "libc",
  "serde",

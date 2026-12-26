@@ -1,19 +1,22 @@
 {
   "id": "spotify",
   "name": "Spotify",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "Spotify голосом и в «Плеере»: лайки, плейлисты, поиск, рекомендации. Играет на самой колонке через Soloist, нужен Spotify Premium.",
   "kind": "rust",
   "arch": "arm64",
-  "api": 1,
+  "api": 2,
   "category": "media",
   "icon": "music",
   "provides": [
     "music",
     "commands"
   ],
+  "permissions": [
+    "music.pcm"
+  ],
   "main": "spotify-plugin",
-  "min_core": "0.11.0",
+  "min_core": "0.11.3",
   "homepage": "https://github.com/n3d27/yajarvis-spotify",
   "settings": [],
   "actions": [

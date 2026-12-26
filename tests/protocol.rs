@@ -16,15 +16,16 @@ async fn init_then_command_then_shutdown() {
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
 
-    write_frame(&mut stdin, &json!({"method":"init","params":{"api":1,"info":{},"settings":{"login_page":false}}})).await.unwrap();
+    write_frame(&mut stdin, &json!({"id":1,"method":"init","params":{"api":2,"info":{},"settings":{"login_page":false}}})).await.unwrap();
     let reply = read_frame(&mut stdout).await.unwrap();
-    assert_eq!(reply["result"]["api"], 1);
+    assert_eq!(reply["result"]["api"], 2);
     assert_eq!(reply["result"]["tools"], json!([]));
 
-    write_frame(&mut stdin, &json!({"method":"command","params":"привет"})).await.unwrap();
-    assert_eq!(read_frame(&mut stdout).await.unwrap(), json!({"result":null}));
+    write_frame(&mut stdin, &json!({"id":2,"method":"command","params":"привет"})).await.unwrap();
+    assert_eq!(read_frame(&mut stdout).await.unwrap(), json!({"id":2,"result":null}));
 
-    write_frame(&mut stdin, &json!({"method":"shutdown","params":null})).await.unwrap();
+    write_frame(&mut stdin, &json!({"id":3,"method":"shutdown","params":null})).await.unwrap();
+    drop(stdin);
     let status = child.wait().await.unwrap();
     assert!(status.success());
     let _ = std::fs::remove_dir_all(&dir);
@@ -43,6 +44,9 @@ mod harness {
         stdin: tokio::process::ChildStdin,
         stdout: tokio::process::ChildStdout,
         pub tools: Value,
+        next: u64,
+        /// Звук, который плагин отдал ядру.
+        pub pcm: Vec<Value>,
     }
 
     /// Заглушка Soloist: control.sh пишет аргументы в `log`, `soloist ctl … now --json` печатает `now.json`.
@@ -103,16 +107,26 @@ mod harness {
         for (k, v) in extra.as_object().unwrap() {
             settings[k] = v.clone();
         }
-        write_frame(&mut stdin, &json!({"method":"init","params":{"api":1,"info":{},"settings":settings}})).await.unwrap();
+        write_frame(&mut stdin, &json!({"id":0,"method":"init","params":{"api":2,"info":{},"settings":settings}})).await.unwrap();
         let reply = read_frame(&mut stdout).await.unwrap();
         let tools = reply["result"]["tools"].clone();
-        Plug { root, solo, child, stdin, stdout, tools }
+        Plug { root, solo, child, stdin, stdout, tools, next: 0, pcm: vec![] }
     }
 
     impl Plug {
         pub async fn call(&mut self, method: &str, params: Value) -> Value {
-            write_frame(&mut self.stdin, &json!({"method":method,"params":params})).await.unwrap();
-            read_frame(&mut self.stdout).await.unwrap()["result"].clone()
+            self.next += 1;
+            write_frame(&mut self.stdin, &json!({"id":self.next,"method":method,"params":params})).await.unwrap();
+            loop {
+                let mut frame = read_frame(&mut self.stdout).await.unwrap();
+                // Плагин тоже зовёт ядро: `music.pcm` здесь играет «сам», как без колонки.
+                if frame["method"].is_string() {
+                    self.pcm.push(frame["params"].take());
+                    write_frame(&mut self.stdin, &json!({"id":frame["id"],"result":null})).await.unwrap();
+                } else if frame["id"] == self.next {
+                    return frame["result"].take();
+                }
+            }
         }
         pub async fn music(&mut self, op: &str, args: Value) -> Value {
             self.call("music", json!({"op":op,"args":args})).await
@@ -139,7 +153,9 @@ mod harness {
             self.log()
         }
         pub async fn finish(mut self) {
-            write_frame(&mut self.stdin, &json!({"method":"shutdown","params":null})).await.unwrap();
+            write_frame(&mut self.stdin, &json!({"id":0,"method":"shutdown","params":null})).await.unwrap();
+            // Ядро при остановке закрывает канал: без этого процесс ждал бы ввода.
+            drop(self.stdin);
             let _ = self.child.wait().await;
             let _ = std::fs::remove_dir_all(&self.root);
         }
@@ -311,6 +327,8 @@ async fn stopped_spotify_is_active_again_when_soloist_plays() {
     p.playing();
     p.music("stop", json!(null)).await;
     assert_eq!(p.wait_log(1).await, ["pause"]);
+    // Заглушка пишет журнал раньше, чем меняет состояние.
+    ms(200).await;
     p.playing();
     let t = std::time::Instant::now();
     let mut s = json!(null);
@@ -622,16 +640,17 @@ async fn logged_out_names_the_device_from_settings() {
 fn settings_json_is_valid_manifest() {
     let m: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
     for (k, v) in [("id", "spotify"), ("name", "Spotify"), ("kind", "rust"), ("arch", "arm64"), ("category", "media"),
-        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.11.0"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
+        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.11.3"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
         assert_eq!(m[k], v, "{k}");
     }
-    assert_eq!(m["api"], 1);
+    assert_eq!(m["api"], 2);
+    assert_eq!(m["permissions"], json!(["music.pcm"]));
     assert_eq!(m["provides"], serde_json::json!(["music", "commands"]));
     // Настраивать нечего: вход и ключи — в мастере, который открывает кнопка карточки.
     assert_eq!(m["settings"], json!([]));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
-    assert_eq!(m["version"], "0.3.4");
+    assert_eq!(m["version"], "0.4.0");
     let d = m["description"].as_str().unwrap();
     assert!(!d.contains("8899"), "{d}");
     assert!(d.chars().count() < 260, "описание длинное: {}", d.chars().count());
@@ -745,4 +764,31 @@ async fn control_phrase_ignored_when_soloist_is_silent() {
     let mut p = harness::start("silentclaim", None).await;
     assert_eq!(p.call("command", json!("дальше")).await, json!(null));
     p.finish().await;
+}
+
+/// Звук идёт через ядро: на время голоса ядро приглушает музыку громкостью и паузу не ставит.
+#[tokio::test(flavor = "current_thread")]
+async fn sound_through_the_core_is_ducked_instead_of_paused() {
+    let capture = std::env::temp_dir().join(format!("spotify-capture-{}.sh", std::process::id()));
+    // Как loopback: 20 мс звука (0x0101) каждые 20 мс.
+    std::fs::write(&capture, "head -c 3840 /dev/zero | tr '\\0' '\\1' > \"$0.pcm\"\nwhile cat \"$0.pcm\"; do sleep 0.02; done\n").unwrap();
+    let env = [("JARVIS_SPOTIFY_CAPTURE", format!("sh {}", capture.display())), ("JARVIS_SPOTIFY_APLAY", "false".to_string())];
+    let mut p = harness::start_env("mixed", None, json!({}), &env).await;
+    p.playing();
+    p.volume(0.0).await;
+    let t = std::time::Instant::now();
+    let mut st = p.music("state", json!(null)).await["state"].clone();
+    while st["mixed"] != true || st["playing"] != true {
+        assert!(t.elapsed().as_secs() < 5, "{st}");
+        ms(50).await;
+        st = p.music("state", json!(null)).await["state"].clone();
+    }
+    assert!(p.pcm.iter().any(|c| c["first"] == true && !c["pcm"].as_str().unwrap().is_empty()));
+    // Пауза человека по-прежнему останавливает музыку.
+    let st = p.music("pause", json!(null)).await["state"].clone();
+    assert_eq!((st["paused"].clone(), st["pcm_released"].clone()), (json!(true), json!(null)), "{st}");
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    p.finish().await;
+    let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
+    let _ = std::fs::remove_file(capture);
 }

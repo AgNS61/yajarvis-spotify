@@ -1,10 +1,11 @@
-//! Музыкальный провайдер ядра (RPC `music`), свои быстрые фразы и настройки плагина.
+//! Музыкальный провайдер ядра (RPC `music` и `volume`), свои быстрые фразы и настройки плагина.
 
 use crate::keys::{self, Keys};
 use crate::library::{self, Api, LIKED_ID};
 use crate::login::{self, Login, OnChange, Player};
 use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::pick::Kind;
+use crate::relay;
 use crate::soloist::{Op, Reach, Soloist, SpotState};
 use crate::start::run_start;
 use crate::web;
@@ -224,6 +225,8 @@ struct Shared {
     /// Что последним сказали ядру в `state`: активен ли Spotify (для журнала).
     reported_active: Arc<AtomicBool>,
     pausing: Arc<Mutex<Option<Pausing>>>,
+    /// Звук Soloist идёт через плагин: `volume` ядра задаёт его громкость, как у YouTube.
+    relay: Option<relay::Volume>,
 }
 
 impl Shared {
@@ -488,7 +491,10 @@ impl Shared {
         let sp = self.seen().sp;
         let view = self.view(sp.as_ref());
         let mut state = music::remote(sp.as_ref(), &view);
-        if self.pausing.lock().unwrap().as_ref().is_some_and(|p| !p.released && p.at.elapsed() < RELEASE_WAIT) {
+        if self.relay.as_ref().is_some_and(relay::Volume::live) {
+            // Динамик не занят: под голосом Джарвиса ядру хватает `volume`, пауза не нужна.
+            state["mixed"] = json!(true);
+        } else if self.pausing.lock().unwrap().as_ref().is_some_and(|p| !p.released && p.at.elapsed() < RELEASE_WAIT) {
             // Голос Джарвиса и Soloist не делят динамик: ядро переспросит и заговорит, когда он свободен.
             state["pcm_released"] = json!(false);
         }
@@ -838,15 +844,34 @@ fn keys_changed(state: &Mutex<Shared>, settings: &Map<String, Value>) {
     web::reset_tokens();
 }
 
+/// Ретранслятор, если он настроен: команды входа и выхода. Тесты подменяют их через env.
+fn relay_setup(settings: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>)> {
+    let split = |cmd: String| cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let aplay = std::env::var("JARVIS_SPOTIFY_APLAY").map(split).unwrap_or_else(|_| relay::aplay_command());
+    match std::env::var("JARVIS_SPOTIFY_CAPTURE") {
+        Ok(cmd) => Some((split(cmd), aplay)),
+        Err(_) => relay::available(std::path::Path::new(&keys::soloist_dir(settings))).then(|| (relay::capture_command(), aplay)),
+    }
+}
+
 pub struct SpotifyPlugin {
     state: Arc<Mutex<Shared>>,
+    relay: Option<tokio::task::JoinHandle<()>>,
     login: Arc<Login>,
     server: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl SpotifyPlugin {
-    pub fn new(settings: &Map<String, Value>) -> Self {
+    pub fn new(settings: &Map<String, Value>, core: relay::Core) -> Self {
         let cache = Arc::new(Cache::default());
+        let (volume, relay) = match relay_setup(settings) {
+            Some((capture, aplay)) => {
+                let volume = relay::Volume::default();
+                eprintln!("spotify-плагин: звук Spotify идёт через ядро");
+                (Some(volume.clone()), Some(relay::spawn(capture, volume, aplay, core)))
+            }
+            None => (None, None),
+        };
         let pausing = Arc::new(Mutex::new(None));
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
@@ -857,12 +882,13 @@ impl SpotifyPlugin {
             pausing,
             polled: Arc::new(Mutex::new(None)),
             reported_active: Arc::new(AtomicBool::new(false)),
+            relay: volume,
         }));
         // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.
         let st = state.clone();
         let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        let p = SpotifyPlugin { state, login, server: Mutex::new(None) };
+        let p = SpotifyPlugin { state, relay, login, server: Mutex::new(None) };
         p.apply(settings, true);
         p
     }
@@ -959,6 +985,13 @@ impl Plugin for SpotifyPlugin {
                     Ok(json!({"message": act.unwrap_or("Spotify не ответил вовремя. Попробуйте ещё раз.".into())}))
                 }
                 "music" => Ok(sh.music(&params).await),
+                // Громкость музыки: ползунок в панели и приглушение под голосом.
+                "volume" => {
+                    if let (Some(relay), Some(v)) = (&sh.relay, params["v"].as_f64()) {
+                        relay.set(v as f32);
+                    }
+                    Ok(Value::Null)
+                }
                 "command" => {
                     let text = params.as_str().unwrap_or("");
                     let r = tokio::time::timeout(COMMAND_BUDGET, sh.command(text)).await.ok().flatten();
@@ -978,6 +1011,9 @@ impl Plugin for SpotifyPlugin {
     }
 
     fn stop(&self) {
+        if let Some(h) = &self.relay {
+            h.abort();
+        }
         if let Some(h) = self.server.lock().unwrap().take() {
             h.abort();
         }
@@ -1001,7 +1037,7 @@ mod tests {
     async fn another_login_starts_with_an_empty_library() {
         let mut settings = Map::new();
         settings.insert("soloist_dir".into(), "/nonexistent-soloist".into());
-        let p = SpotifyPlugin::new(&settings);
+        let p = SpotifyPlugin::new(&settings, Arc::new(|_| Box::pin(async { Err("недоступен".into()) })));
         let old = p.shared();
         old.shelf.lock().unwrap().set_library(json!({"playlists": [], "error": ""}));
         old.shelf.lock().unwrap().set_liked(vec![json!({"ID": "spotify:track:a"})]);

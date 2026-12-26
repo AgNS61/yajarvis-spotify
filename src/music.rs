@@ -144,6 +144,9 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
 pub fn snapshot(sp: Option<&SpotState>, v: &View, liked: Option<&[String]>, next: &[Value]) -> Value {
     let r = remote(sp, v);
     let sp = sp.filter(|_| v.starting.is_none());
+    // На повторе следующим будет этот же трек, а не то, что стоит за ним в плейлисте.
+    let again = sp.filter(|s| s.repeat == "track").map(track);
+    let next = again.as_ref().map_or(next, std::slice::from_ref);
     json!({
         "source": SOURCE_ID,
         "source_name": SOURCE_NAME,

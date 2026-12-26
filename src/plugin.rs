@@ -57,6 +57,9 @@ const TOOL_BUDGET: Duration = Duration::from_secs(12);
 /// Дольше свои плейлисты перед запуском не ждём: ищем во всём Spotify.
 const OWN_BUDGET: Duration = Duration::from_secs(6);
 const PLAYLISTS_TOOL: &str = "spotify_playlists";
+const SHUFFLE_TOOL: &str = "spotify_shuffle";
+/// Застрявший повтор перезапускаем не чаще: Soloist нужно время на перемотку.
+const RESTART_EVERY: Duration = Duration::from_secs(5);
 const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
 const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
@@ -139,6 +142,8 @@ struct Flags {
     starting: Option<Starting>,
     /// Последней была пауза (человека или ядра под разговор): смена трека должна включить музыку.
     paused: bool,
+    /// Когда перезапускали застрявший повтор.
+    restarted: Option<Instant>,
 }
 
 /// Пауза в работе: с её отправки до опроса после неё. Всё это время музыка для ядра на паузе.
@@ -274,8 +279,13 @@ impl Shared {
 
     async fn start(&self, plan: Plan) -> Result<Plan, String> {
         let c = &self.ctx;
-        if let Some(r) = self.seen_fresh().await.err {
+        let seen = self.seen_fresh().await;
+        if let Some(r) = seen.err {
             return Err(r);
+        }
+        // Повтор был для прошлого трека: в новом плейлисте он крутил бы первую песню.
+        if seen.sp.is_some_and(|sp| sp.repeat == "track") {
+            let _ = self.queue.send((c.soloist.clone(), Op::Repeat(false)));
         }
         {
             let mut f = self.flags.lock().unwrap();
@@ -320,8 +330,11 @@ impl Shared {
             other => Seen { sp: None, err: c.unreachable_reply(&other), at: Some(now), good: None },
         };
         let mut cached = self.cache.seen.lock().unwrap();
-        if seen.sp.is_some() {
+        if let Some(sp) = &seen.sp {
             seen.good = Some(now);
+            if sp.repeat_stuck() {
+                self.restart_repeat();
+            }
         } else if let (Some(last), Some(good)) = (cached.sp.clone(), cached.good)
             && good.elapsed() < HOLD_LAST
             && !logged_out
@@ -335,6 +348,16 @@ impl Shared {
         *cached = seen;
         drop(cached);
         self.cache.busy.store(false, Ordering::Release);
+    }
+
+    /// Сторож Soloist видит застрявший повтор, но его перезапуск не срабатывает: перематываем сами.
+    fn restart_repeat(&self) {
+        let mut f = self.flags.lock().unwrap();
+        if f.restarted.is_none_or(|at| at.elapsed() >= RESTART_EVERY) {
+            f.restarted = Some(Instant::now());
+            eprintln!("spotify-плагин: повтор застрял в конце трека, включаю сначала");
+            let _ = self.queue.send((self.ctx.soloist.clone(), Op::Seek(0)));
+        }
     }
 
     /// Состояние без ожидания: из кэша; несвежий кэш обновляется в фоне.
@@ -720,6 +743,31 @@ impl Shared {
         Some(json!({"handled": true, "answer": answer, "state": state}))
     }
 
+    /// Перемешать то, что играет, или вернуть порядок. `None` — Spotify не играет, просьба не наша.
+    async fn shuffle(&self, on: bool) -> Option<&'static str> {
+        // Пауза не помеха: ядро само ставит её, пока слушает команду.
+        let paused = {
+            let f = self.flags.lock().unwrap();
+            if f.stopped.is_some() {
+                return None;
+            }
+            f.paused
+        };
+        let sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
+        if sp.status != "playing" && !(paused && sp.status == "paused") {
+            return None;
+        }
+        let _ = self.queue.send((self.ctx.soloist.clone(), Op::Shuffle(on)));
+        // На повторе одного трека до перемешанного списка дело не дойдёт.
+        if on && sp.repeat == "track" {
+            let _ = self.queue.send((self.ctx.soloist.clone(), Op::Repeat(false)));
+        }
+        let mut shelf = self.shelf.lock().unwrap();
+        shelf.next.clear();
+        shelf.next_for = None;
+        Some(if on { "Перемешал." } else { "Включил по порядку." })
+    }
+
     /// Свои быстрые фразы: отвечают сразу, работа идёт в фоне. `None` — не наша фраза.
     async fn command(&self, text: &str) -> Option<Value> {
         let text = normalize(text);
@@ -728,21 +776,7 @@ impl Shared {
         }
         match music::phrase(&text)? {
             Phrase::Shuffle(on) => {
-                // Только пока играет Spotify: иначе «перемешай» не наше. Пауза не помеха:
-                // ядро само ставит её, пока слушает команду.
-                let paused = {
-                    let f = self.flags.lock().unwrap();
-                    if f.stopped.is_some() {
-                        return None;
-                    }
-                    f.paused
-                };
-                let sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
-                if sp.status != "playing" && !(paused && sp.status == "paused") {
-                    return None;
-                }
-                let _ = self.queue.send((self.ctx.soloist.clone(), Op::Shuffle(on)));
-                let answer = if on { "Перемешал." } else { "Включил по порядку." };
+                let answer = self.shuffle(on).await?;
                 Some(json!({"handled": true, "answer": answer}))
             }
             Phrase::Play { want, query } => {
@@ -1037,6 +1071,11 @@ impl Plugin for SpotifyPlugin {
                         Err(_) => Err(fail("слишком долго")),
                     }
                 }
+                "tool" if params["name"] == SHUFFLE_TOOL => {
+                    let on = params["arguments"]["on"].as_bool().unwrap_or(true);
+                    eprintln!("spotify-плагин: ядро: {SHUFFLE_TOOL} {on}");
+                    Ok(json!(sh.shuffle(on).await.unwrap_or(NOTHING)))
+                }
                 "command" => {
                     let text = params.as_str().unwrap_or("");
                     let r = tokio::time::timeout(COMMAND_BUDGET, sh.command(text)).await.ok().flatten();
@@ -1055,6 +1094,17 @@ impl Plugin for SpotifyPlugin {
                 или просят включить свой плейлист, а точное название неясно. Вслух называй несколько, а не весь список. \
                 Чтобы включить, вызови play_music: query «плейлист <название из списка>», source «spotify».",
             "parameters": {"type": "object", "properties": {}}
+        }), json!({
+            "type": "function",
+            "name": SHUFFLE_TOOL,
+            "description": "Перемешать то, что сейчас играет в Spotify, или вернуть обычный порядок. Вызывай на «перемешай», «включи перемешивание», \
+                «в случайном порядке», «играй по порядку». Это не повтор: «включи повтор» в music_control повторяет один трек. \
+                Чтобы включить другой плейлист сразу вперемешку, добавь «вперемешку» в query у play_music.",
+            "parameters": {
+                "type": "object",
+                "properties": {"on": {"type": "boolean", "description": "true — перемешать, false — по порядку"}},
+                "required": ["on"]
+            }
         })]
     }
 

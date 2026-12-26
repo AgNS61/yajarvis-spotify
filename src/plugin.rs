@@ -841,7 +841,7 @@ fn keys_changed(state: &Mutex<Shared>, settings: &Map<String, Value>) {
 pub struct SpotifyPlugin {
     state: Arc<Mutex<Shared>>,
     login: Arc<Login>,
-    server: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
 }
 
 impl SpotifyPlugin {
@@ -906,10 +906,10 @@ impl SpotifyPlugin {
     fn open_login(&self) -> Option<String> {
         self.login.touch();
         let mut server = self.server.lock().unwrap();
-        if server.as_ref().is_none_or(|h| h.is_finished()) {
+        if server.as_ref().is_none_or(|(_, h)| h.is_finished()) {
             let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, login::PORT));
-            let handle = match login::bind(addr).and_then(|l| login::serve(self.login.clone(), l)) {
-                Ok((_, h)) => h,
+            let (local, handle) = match login::bind_with_fallback(addr, login::FALLBACK_PORT).and_then(|l| login::serve(self.login.clone(), l)) {
+                Ok(pair) => pair,
                 Err(e) => {
                     eprintln!("spotify-плагин: страница входа не открылась: {e}");
                     return None;
@@ -930,10 +930,10 @@ impl SpotifyPlugin {
                 }
                 stop.abort();
             });
-            *server = Some(handle);
+            *server = Some((local, handle));
         }
         let host = login::pick_lan_ip(&login::interfaces()).map_or("<ip колонки>".to_string(), |ip| ip.to_string());
-        Some(format!("http://{host}:{}", login::PORT))
+        Some(format!("http://{host}:{}", server.as_ref()?.0.port()))
     }
 }
 
@@ -979,7 +979,7 @@ impl Plugin for SpotifyPlugin {
 
     fn stop(&self) {
         if let Some(h) = self.server.lock().unwrap().take() {
-            h.abort();
+            h.1.abort();
         }
     }
 }

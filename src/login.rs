@@ -15,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 pub const PORT: u16 = 8899;
+pub const FALLBACK_PORT: u16 = 8898;
 /// Старый адрес возврата: на нём ничего нет, адрес страницы с ошибкой человек копирует сам.
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 /// Страница, которая возвращает браузер на колонку (`docs/index.html`, GitHub Pages): Spotify не
@@ -529,6 +530,7 @@ pub struct View {
     pub logged: Option<Who>,
     /// Ключи введены в мастере, значит, в приложении прописан `BRIDGE_URI`.
     pub own_app: bool,
+    pub manual_only: bool,
     pub sources: Sources,
     /// `None` — ключей ещё нет.
     pub links: Option<Links>,
@@ -693,6 +695,7 @@ fn soloist_step(o: &mut String, v: &View, csrf: &str) {
 }
 
 fn app_step(o: &mut String, v: &View, csrf: &str) {
+    let redirect = if v.manual_only { REDIRECT_URI } else { BRIDGE_URI };
     let have = v.links.is_some();
     if have {
         o.push_str("<h2>Ключи приложения сохранены</h2>");
@@ -705,7 +708,7 @@ fn app_step(o: &mut String, v: &View, csrf: &str) {
         "<ol class=steps><li>Откройте <a href=\"{DASHBOARD}\" target=_blank rel=noreferrer>developer.spotify.com/dashboard</a><small>Войдите в Spotify и примите условия, если попросят.</small></li>\
 <li>Нажмите <kbd>Create app</kbd></li>\
 <li>Заполните <kbd>App name</kbd> и <kbd>App description</kbd><small>Подойдёт любое, например YaJarvis.</small></li>\
-<li>В <kbd>Redirect URIs</kbd> вставьте адрес и нажмите <kbd>Add</kbd><code class=copy>{BRIDGE_URI}</code></li>\
+<li>В <kbd>Redirect URIs</kbd> вставьте адрес и нажмите <kbd>Add</kbd><code class=copy>{redirect}</code></li>\
 <li>Отметьте <kbd>Web API</kbd>, согласитесь с условиями и нажмите <kbd>Save</kbd></li>\
 <li>Скопируйте ключи сюда<small>Client Secret откроется по ссылке View client secret.</small></li></ol>\
 <form method=post action=\"/creds\">{csrf}<label>Client ID<input name=client_id autocomplete=off autocapitalize=off spellcheck=false maxlength=200 required></label><label>Client Secret<input name=client_secret type=password autocomplete=off maxlength=200 required></label><button type=submit>Проверить и сохранить</button></form>"
@@ -738,7 +741,12 @@ fn login_step(o: &mut String, v: &View, csrf: &str, logged: bool) {
             o.push_str("<div class=\"msg bad\">Вход сохранён, но Spotify его не подтвердил. Войдите ещё раз.</div>");
         }
     }
-    if v.own_app {
+    let bridge_hint = if v.manual_only {
+        format!("<p>Используется резервный порт. Добавьте в Redirect URIs приложения Spotify адрес <code class=copy>{REDIRECT_URI}</code> и сохраните настройки.</p>")
+    } else {
+        format!("<details><summary>Не хочу копировать адрес</summary><p>Добавьте в <a href=\"{DASHBOARD}\" target=_blank rel=noreferrer>настройках приложения</a> в <kbd>Redirect URIs</kbd> этот адрес, сохраните и <a href=\"{}\" rel=noreferrer>войдите так</a>.<code class=copy>{BRIDGE_URI}</code></p></details>", e(&l.bridge))
+    };
+    if v.own_app && !v.manual_only {
         o.push_str(&format!(
             "<p class=lead>Нажмите кнопку и согласитесь. Spotify сам вернёт вас сюда.</p><p><a class=btn href=\"{}\" rel=noreferrer>Войти через Spotify</a></p>\
 <details><summary>Spotify пишет «redirect_uri: Not matching configuration»</summary><p>В <a href=\"{DASHBOARD}\" target=_blank rel=noreferrer>настройках приложения</a> в <kbd>Redirect URIs</kbd> должен быть точно такой адрес, с косой чертой в конце. После <kbd>Add</kbd> нажмите <kbd>Save</kbd>.<code class=copy>{BRIDGE_URI}</code></p></details>",
@@ -748,9 +756,8 @@ fn login_step(o: &mut String, v: &View, csrf: &str, logged: bool) {
         o.push_str(&format!(
             "<ol class=steps><li>Войдите и согласитесь<small><a href=\"{}\" target=_blank rel=noreferrer>Войти через Spotify</a></small></li><li>Откроется страница с ошибкой<small>Так и должно быть.</small></li><li>Скопируйте её адрес из строки браузера и вставьте сюда</li></ol>\
 <form method=post action=\"/code\">{csrf}<label>Адрес страницы с ошибкой <small>начинается с {REDIRECT_URI}</small><textarea name=url rows=3 autocomplete=off autocapitalize=off spellcheck=false maxlength=4000></textarea></label><button type=submit>Готово</button></form>\
-<details><summary>Не хочу копировать адрес</summary><p>Добавьте в <a href=\"{DASHBOARD}\" target=_blank rel=noreferrer>настройках приложения</a> в <kbd>Redirect URIs</kbd> этот адрес, сохраните и <a href=\"{}\" rel=noreferrer>войдите так</a>.<code class=copy>{BRIDGE_URI}</code></p></details>",
-            e(&l.paste),
-            e(&l.bridge)
+{bridge_hint}",
+            e(&l.paste)
         ));
     }
     if logged {
@@ -907,6 +914,8 @@ impl Login {
             flash,
             logged,
             own_app: sources.client_id == Source::Page,
+            manual_only: host.rsplit_once(':')
+                .is_some_and(|(_, port)| port.parse::<u16>().ok() == Some(FALLBACK_PORT)),
             sources,
             links,
             player: *self.player.lock().unwrap(),
@@ -1181,6 +1190,15 @@ async fn connection(login: Arc<Login>, mut s: TcpStream, peer: SocketAddr) {
 }
 
 /// Занимает порт (синхронно, чтобы ошибку увидеть сразу). Нужен контекст tokio.
+pub fn bind_with_fallback(addr: SocketAddr, fallback: u16) -> std::io::Result<TcpListener> {
+    match bind(addr) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            bind(SocketAddr::new(addr.ip(), fallback))
+        }
+        result => result,
+    }
+}
+
 pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let l = std::net::TcpListener::bind(addr)?;
     l.set_nonblocking(true)?;
@@ -1213,6 +1231,26 @@ pub fn serve(login: Arc<Login>, listener: TcpListener) -> std::io::Result<(Socke
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn login_port_fallback_on_real_socket_conflict() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary = occupied.local_addr().unwrap();
+
+        let fallback = bind_with_fallback(primary, 0).unwrap();
+        assert_ne!(fallback.local_addr().unwrap().port(), primary.port());
+
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = bind_with_fallback(
+            primary,
+            second.local_addr().unwrap().port()
+        ).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+
+        drop(occupied);
+        let listener = bind_with_fallback(primary, 0).unwrap();
+        assert_eq!(listener.local_addr().unwrap(), primary);
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -1399,12 +1437,12 @@ mod tests {
             bridge: authorize_url("abcd1234clientid", BRIDGE_URI, "st\"<1.192.168.1.50:8899"),
             paste: authorize_url("abcd1234clientid", REDIRECT_URI, "st"),
         });
-        render(&View { csrf: "csrf-token".into(), flash: Flash::Ok("<b>x</b>".into()), logged, own_app, sources: Sources::default(), links, player, stage: Stage::Idle, step: None, client_id: "abcd1234clientid".into(), soloist: true })
+        render(&View { csrf: "csrf-token".into(), flash: Flash::Ok("<b>x</b>".into()), logged, own_app, manual_only: false, sources: Sources::default(), links, player, stage: Stage::Idle, step: None, client_id: "abcd1234clientid".into(), soloist: true })
     }
 
     fn on(step: Step, player: Player, keys: bool, logged: Option<Who>, stage: Stage) -> String {
         let links = keys.then(|| Links { bridge: "https://b".into(), paste: "https://p".into() });
-        render(&View { csrf: "c".into(), flash: Flash::None, logged, own_app: true, sources: Sources::default(), links, player, stage, step: Some(step), client_id: "id<1>".into(), soloist: player != Player::Missing })
+        render(&View { csrf: "c".into(), flash: Flash::None, logged, own_app: true, manual_only: false, sources: Sources::default(), links, player, stage, step: Some(step), client_id: "id<1>".into(), soloist: player != Player::Missing })
     }
 
     #[test]

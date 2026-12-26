@@ -260,11 +260,23 @@ async fn repeat_stuck_at_the_end_starts_again() {
     assert!(p.log().is_empty(), "трек ещё играет");
     // Трек длится 178,6 с: Soloist молчит, но считает время дальше.
     p.now(repeat, "playing", 181_000);
-    for _ in 0..4 {
+    for _ in 0..8 {
         assert_eq!(p.music("state", json!(null)).await["state"]["active"], true);
         ms(500).await;
     }
     assert_eq!(p.log(), ["ctl seek 0"], "перемотка одна, пока Soloist её выполняет");
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeat_waiting_on_the_last_seconds_starts_again() {
+    let mut p = harness::start("stuckbuf", None).await;
+    p.now(r#"{"shuffle":false,"repeat":"track"}"#, "buffering", 176_600);
+    for _ in 0..8 {
+        p.music("state", json!(null)).await;
+        ms(500).await;
+    }
+    assert_eq!(p.log(), ["ctl seek 0"]);
     p.finish().await;
 }
 

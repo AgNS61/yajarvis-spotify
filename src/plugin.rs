@@ -60,6 +60,8 @@ const PLAYLISTS_TOOL: &str = "spotify_playlists";
 const SHUFFLE_TOOL: &str = "spotify_shuffle";
 /// Застрявший повтор перезапускаем не чаще: Soloist нужно время на перемотку.
 const RESTART_EVERY: Duration = Duration::from_secs(5);
+/// Дольше этого повторяемый трек не стоит в конце сам: он застрял.
+const STUCK_AFTER: Duration = Duration::from_millis(1500);
 const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
 const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
@@ -142,6 +144,8 @@ struct Flags {
     starting: Option<Starting>,
     /// Последней была пауза (человека или ядра под разговор): смена трека должна включить музыку.
     paused: bool,
+    /// С какого времени повторяемый трек стоит в конце.
+    at_end: Option<Instant>,
     /// Когда перезапускали застрявший повтор.
     restarted: Option<Instant>,
 }
@@ -332,9 +336,7 @@ impl Shared {
         let mut cached = self.cache.seen.lock().unwrap();
         if let Some(sp) = &seen.sp {
             seen.good = Some(now);
-            if sp.repeat_stuck() {
-                self.restart_repeat();
-            }
+            self.mind_repeat(sp.repeat_at_end());
         } else if let (Some(last), Some(good)) = (cached.sp.clone(), cached.good)
             && good.elapsed() < HOLD_LAST
             && !logged_out
@@ -351,9 +353,14 @@ impl Shared {
     }
 
     /// Сторож Soloist видит застрявший повтор, но его перезапуск не срабатывает: перематываем сами.
-    fn restart_repeat(&self) {
+    fn mind_repeat(&self, at_end: bool) {
         let mut f = self.flags.lock().unwrap();
-        if f.restarted.is_none_or(|at| at.elapsed() >= RESTART_EVERY) {
+        if !at_end {
+            f.at_end = None;
+            return;
+        }
+        let stuck = f.at_end.get_or_insert_with(Instant::now).elapsed() >= STUCK_AFTER;
+        if stuck && f.restarted.is_none_or(|at| at.elapsed() >= RESTART_EVERY) {
             f.restarted = Some(Instant::now());
             eprintln!("spotify-плагин: повтор застрял в конце трека, включаю сначала");
             let _ = self.queue.send((self.ctx.soloist.clone(), Op::Seek(0)));

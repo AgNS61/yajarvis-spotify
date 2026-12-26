@@ -71,7 +71,7 @@ mod harness {
         // `soloist ctl -w <addr> <команда> …`: `now` читает now.json, остальное пишется в журнал.
         std::fs::write(
             solo.join("bin/soloist"),
-            format!("#!/bin/sh\nshift 3\nif [ \"$1\" = now ]; then cat '{dir}/now.json'; elif [ \"$1\" = queue ]; then cat '{dir}/queue.json' 2>/dev/null || true; else echo \"ctl $*\" >> '{dir}/log'; fi\n"),
+            format!("#!/bin/sh\nshift 3\nif [ \"$1\" = now ]; then echo \"$GLIBC_TUNABLES\" >> '{dir}/polls'; cat '{dir}/now.json'; elif [ \"$1\" = queue ]; then cat '{dir}/queue.json' 2>/dev/null || true; else echo \"ctl $*\" >> '{dir}/log'; fi\n"),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -152,6 +152,21 @@ mod harness {
                 .replacen("\"options\":{\"shuffle\":true}", &format!("\"options\":{options}"), 1)
                 .replacen("\"position_ms\":62762", &format!("\"position_ms\":{pos_ms}"), 1);
             std::fs::write(self.solo.join("now.json"), now).unwrap();
+        }
+        /// Опросы Soloist: у каждого — `GLIBC_TUNABLES`, с которым его запустили.
+        pub fn polls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.solo.join("polls")).unwrap_or_default().lines().map(String::from).collect()
+        }
+        /// Ядро спрашивает `state` раз в полсекунды столько времени; сколько раз опросили Soloist.
+        pub async fn polls_while_asked(&mut self, ms: u64) -> usize {
+            let before = self.polls().len();
+            let t = Instant::now();
+            while t.elapsed().as_millis() < ms as u128 {
+                self.music("state", json!(null)).await;
+                self.music("snapshot", json!(null)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            self.polls().len() - before
         }
         pub fn log(&self) -> Vec<String> {
             std::fs::read_to_string(self.solo.join("log")).unwrap_or_default().lines().map(String::from).collect()
@@ -849,6 +864,38 @@ async fn control_phrase_ignored_when_soloist_is_silent() {
 }
 
 /// Звук идёт через ядро: на время голоса ядро приглушает музыку громкостью и паузу не ставит.
+#[tokio::test(flavor = "current_thread")]
+async fn silent_spotify_is_asked_rarely() {
+    let mut p = harness::start("quiet", None).await;
+    p.music("state", json!(null)).await;
+    let idle = p.polls_while_asked(6000).await;
+    assert!((1..=2).contains(&idle), "в тишине опросов: {idle}");
+    // Заиграл с телефона: ядро узнаёт само, а дальше опрос снова частый.
+    p.playing();
+    let t = std::time::Instant::now();
+    while p.music("state", json!(null)).await["state"]["playing"] != true {
+        assert!(t.elapsed().as_secs() < 6, "ядро не узнало, что Spotify играет");
+        ms(200).await;
+    }
+    let playing = p.polls_while_asked(4000).await;
+    assert!(playing >= 3, "во время музыки опросов: {playing}");
+    // Без этой настройки каждый опрос пишет в системный журнал Станции 25 строк.
+    assert!(p.polls().iter().all(|t| t == "glibc.pthread.rseq=0"), "{:?}", p.polls());
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn command_sees_spotify_started_from_the_phone() {
+    let mut p = harness::start("phone", None).await;
+    p.music("state", json!(null)).await;
+    p.playing();
+    ms(1600).await;
+    // «Следующий» приходит от ядра как `related`: играющему Spotify это следующий трек, а не новая волна.
+    assert_eq!(p.music("related", json!(null)).await["value"], "Включил следующий трек.");
+    assert_eq!(p.wait_log(1).await, ["next"]);
+    p.finish().await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn sound_through_the_core_is_ducked_instead_of_paused() {
     let capture = std::env::temp_dir().join(format!("spotify-capture-{}.sh", std::process::id()));

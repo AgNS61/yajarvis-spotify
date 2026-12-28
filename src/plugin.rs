@@ -1103,8 +1103,8 @@ impl Shared {
             return self.control(c).await;
         }
         let Some(phrase) = music::phrase(&text) else {
-            // Иначе ядро может принять «включи … вперемешку» за сценарий Алисы и оборвать ответ.
-            return music::shuffles_named(&text).then(|| json!({"passthrough": true}));
+            // Иначе ядро примет фразу за сценарий Алисы: оборвёт ответ или спросит её вместо модели.
+            return (music::shuffles_named(&text) || music::asks_playlists(&text)).then(|| json!({"passthrough": true}));
         };
         match phrase {
             Phrase::Shuffle(on) => {

@@ -342,6 +342,11 @@ pub fn shuffles_named(text: &str) -> bool {
     text.split_whitespace().any(|w| PLAY_VERBS.contains(&w)) && SHUFFLE_MARKERS.iter().any(|m| text.contains(m))
 }
 
+/// «Какие у меня плейлисты»: ядро отдаёт такой вопрос Алисе, а она наших плейлистов не знает.
+pub fn asks_playlists(text: &str) -> bool {
+    text.starts_with("какие ") && text.contains(" плейлист") && !text.contains("яндекс")
+}
+
 /// Разбор нормализованной фразы (нижний регистр, ё→е, без знаков). `None` — не наша.
 pub fn phrase(text: &str) -> Option<Phrase> {
     if SHUFFLE_ON.contains(&text) {

@@ -860,6 +860,19 @@ async fn named_shuffle_request_goes_to_the_model() {
     p.finish().await;
 }
 
+/// Лог 28.12, 15:44:03: «какие у меня плейлисты в спотифай» ядро отдало Алисе, до инструмента не дошло.
+#[tokio::test(flavor = "current_thread")]
+async fn question_about_playlists_goes_to_the_model() {
+    let mut p = harness::start("which", None).await;
+    for ask in ["какие у меня плейлисты в спотифай", "Какие есть плейлисты?"] {
+        assert_eq!(p.call("command", json!(ask)).await, json!({"passthrough": true}), "{ask}");
+    }
+    for other in ["какие у меня плейлисты в яндекс музыке", "какие у меня таймеры", "что такое плейлист"] {
+        assert_eq!(p.call("command", json!(other)).await, json!(null), "{other}");
+    }
+    p.finish().await;
+}
+
 /// Ядро не сказало, говорит ли Джарвис: музыка всё равно включается.
 #[tokio::test(flavor = "current_thread")]
 async fn music_starts_when_the_core_sends_no_volume() {

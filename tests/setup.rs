@@ -349,3 +349,51 @@ async fn expired_build_is_named_instead_of_a_missing_player() {
     let page = ask(&l, "GET", "/?step=soloist", "").await;
     assert!(page.contains("скоро перестанет работать") && page.contains("Плеер работает"), "{page}");
 }
+
+/// Запуск из `start.sh` пакета 1.6.3. `nohup` здесь капризный, как на Станции Миди с GLIBC 2.30 (Issue #10):
+/// с библиотеками Soloist не работает.
+const MIDI_START: &str = "#!/bin/sh\nset -e\nAPI_KEY=\"spak_old-old-old-old\"\nDUCK_PRELOAD=\"\"\n\
+nohup() { [ -z \"$LD_LIBRARY_PATH\" ] || { echo \"nohup: /lib/ld-linux-aarch64.so.1: version \\`GLIBC_2.35' not found (required by /data/opt/soloist/lib64/libc.so.6)\"; return 1; }; \"$@\"; }\n\
+LD_LIBRARY_PATH=\"@DIR@/lib64\" \\\nLD_PRELOAD=\"$DUCK_PRELOAD\" \\\nnohup @DIR@/player \\\n    -n \"Кухня\" \\\n    -k \"$API_KEY\" > @DIR@/soloist.log 2>&1 &\nwait $!\n";
+
+fn midi(dir: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let solo = dir.join("solo");
+    std::fs::create_dir_all(&solo).unwrap();
+    let here = dir.display().to_string();
+    std::fs::write(solo.join("start.sh"), MIDI_START.replace("@DIR@", &here)).unwrap();
+    std::fs::write(dir.join("player"), format!("#!/bin/sh\necho \"играет $2 $4 $LD_LIBRARY_PATH\" > {here}/plays\n")).unwrap();
+    std::fs::set_permissions(dir.join("player"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    solo
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn soloist_that_cannot_start_on_midi_is_mended() {
+    let (s, dir) = setup("midi", "#!/bin/sh\n", None).await;
+    let solo = midi(&dir);
+    s.mend(&solo);
+    assert_eq!(s.stage(), Stage::Idle, "журнала с этой ошибкой нет: ничего не трогаем");
+    assert!(!std::process::Command::new("sh").arg(solo.join("start.sh")).status().unwrap().success(), "поломка повторяется");
+    assert!(!dir.join("plays").exists());
+    s.mend(&solo);
+    assert_eq!(finish(&s).await, Stage::Done);
+    assert_eq!(std::fs::read_to_string(dir.join("plays")).unwrap(), format!("играет Кухня spak_old-old-old-old {}/lib64\n", dir.display()));
+    let fixed = std::fs::read_to_string(solo.join("start.sh")).unwrap();
+    // Ошибка в журнале осталась, а чинить уже нечего: по кругу не запускаем.
+    std::fs::write(dir.join("soloist.log"), "nohup: ld: version `GLIBC_2.35' not found (required by libc.so.6)\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.mend(&solo);
+    assert_eq!(s.stage(), Stage::Idle);
+    assert_eq!(std::fs::read_to_string(solo.join("start.sh")).unwrap(), fixed);
+}
+
+/// Установщик пишет `start.sh` сам и сразу запускает: чиним его ещё до запуска.
+#[tokio::test(flavor = "current_thread")]
+async fn installer_is_mended_before_it_runs() {
+    let script = "#!/bin/sh\ncat > @DIR@/start.sh << START_EOF\nLD_LIBRARY_PATH=\"/data/opt/soloist/lib64\" \\\\\nLD_PRELOAD=\"\\$DUCK_PRELOAD\" \\\\\nnohup /data/opt/soloist/bin/soloist \\\\\n    -n \"$2\" &\nSTART_EOF\n";
+    let (s, dir) = setup("installer", script, None).await;
+    s.start(Order::new(KEY, "", None).ok().unwrap());
+    assert_eq!(finish(&s).await, Stage::Done);
+    let start = std::fs::read_to_string(dir.join("start.sh")).unwrap();
+    assert!(start.starts_with("nohup env LD_LIBRARY_PATH=\"/data/opt/soloist/lib64\" \\\nLD_PRELOAD=\"$DUCK_PRELOAD\" \\\n/data/opt/soloist/bin/soloist \\\n    -n"), "{start}");
+}

@@ -1194,6 +1194,11 @@ impl Login {
     }
 
     /// Подменить источник пакета Soloist (тесты).
+    /// Починить Soloist, который не может запуститься из-за своих же библиотек (см. `Setup::mend`).
+    pub fn mend_soloist(&self) {
+        self.setup.mend(&self.soloist_file(""));
+    }
+
     pub fn with_setup(mut self, setup: Setup) -> Login {
         self.setup = setup;
         self

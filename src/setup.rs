@@ -135,6 +135,7 @@ enum Job {
     Remove(PathBuf),
     /// Папка Soloist.
     Update(PathBuf),
+    Mend(PathBuf),
 }
 
 #[derive(Clone)]
@@ -176,6 +177,16 @@ impl Setup {
         self.spawn(Job::Update(dir));
     }
 
+    /// Soloist не запустился, потому что `nohup` получил его библиотеки: чинит `start.sh` и запускает.
+    /// Так бывает на Станции Миди с GLIBC 2.30. Другие причины не трогает.
+    pub fn mend(&self, dir: &Path) {
+        let log = std::fs::read_to_string(&self.env.log).unwrap_or_default();
+        let broken = log.lines().any(|l| l.starts_with("nohup:") && l.contains("GLIBC_") && l.contains("not found"));
+        if broken && std::fs::read_to_string(dir.join("start.sh")).is_ok_and(|s| mended(&s).is_some()) {
+            self.spawn(Job::Mend(dir.to_path_buf()));
+        }
+    }
+
     pub fn expiry(&self) -> Expiry {
         let mut head = Vec::new();
         // Срок Soloist проверяет при запуске, это начало журнала.
@@ -205,6 +216,7 @@ impl Setup {
                 Job::Rekey(order, script) => ("перезапущен с новым ключом", me.rekey(script, order).await.map(|()| Stage::Done)),
                 Job::Remove(script) => ("удалён", me.uninstall(script).await.map(|()| Stage::Removed)),
                 Job::Update(dir) => ("обновлён", me.upgrade(dir).await),
+                Job::Mend(dir) => ("запущен", me.repair(dir).await.map(|()| Stage::Done)),
             };
             let _ = std::fs::remove_dir_all(&me.env.work);
             let stage = match result {
@@ -221,7 +233,7 @@ impl Setup {
                     // Установщик ключ не печатает, но на страницу и в журнал он не должен попасть никогда.
                     Stage::Failed(why, match &job {
                         Job::Install(order) | Job::Rekey(order, _) => log.replace(&order.key, "…"),
-                        Job::Remove(_) | Job::Update(_) => log,
+                        Job::Remove(_) | Job::Update(_) | Job::Mend(_) => log,
                     })
                 }
             };
@@ -268,6 +280,8 @@ impl Setup {
         }
         let _ = std::fs::remove_file(&package);
         let script = find_installer(&work).ok_or_else(|| plain("в пакете нет установщика".into()))?;
+        // Установщик сам пишет `start.sh` и сразу его запускает.
+        mend_file(&script).map_err(|_| plain("не удалось подготовить установщик".into()))?;
 
         self.say("Устанавливаю на колонку. Это займёт до двух минут");
         self.install(&script, order).await
@@ -337,6 +351,7 @@ impl Setup {
             Err(e) => Err(e),
         };
         let _ = std::fs::remove_file(self.env.work.join(PACKAGE));
+        let _ = mend_file(&dir.join("start.sh"));
         self.say(if put.is_ok() { "Запускаю новый Soloist" } else { "Возвращаю прежний Soloist" });
         let up = self.script(&dir.join("start.sh")).await;
         put.and(up)?;
@@ -374,10 +389,20 @@ impl Setup {
         std::fs::create_dir_all(&self.env.work).map_err(|_| plain("не удалось создать временную папку"))?;
         let old = std::fs::read_to_string(script).map_err(|_| plain("не нашёл настройки Soloist"))?;
         let new = with_key(&old, &order.key).ok_or_else(|| plain("не нашёл ключ в настройках Soloist"))?;
+        let new = mended(&new).unwrap_or(new);
         replace_script(script, &new).map_err(|_| plain("не удалось записать настройки Soloist"))?;
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(script);
         self.execute(cmd, "").await
+    }
+
+    async fn repair(&self, dir: &Path) -> Result<(), (String, String)> {
+        let plain = |why: &str| (why.to_string(), String::new());
+        self.say("Чиню запуск Soloist");
+        std::fs::create_dir_all(&self.env.work).map_err(|_| plain("не удалось создать временную папку"))?;
+        let start = dir.join("start.sh");
+        mend_file(&start).map_err(|_| plain("не удалось записать настройки Soloist"))?;
+        self.script(&start).await
     }
 
     async fn install(&self, script: &Path, order: &Order) -> Result<(), (String, String)> {
@@ -462,6 +487,26 @@ fn with_key(script: &str, key: &str) -> Option<String> {
         }
     }
     found.then_some(out)
+}
+
+/// Скрипт пакета, в котором библиотеки Soloist получает только Soloist, а не `nohup`: `None` — менять нечего.
+/// Было `LD_LIBRARY_PATH=… LD_PRELOAD=… nohup soloist`, станет `nohup env LD_LIBRARY_PATH=… LD_PRELOAD=… soloist`.
+/// Системному `nohup` чужая glibc не подходит, если своя старше: Станция Миди с GLIBC 2.30.
+fn mended(script: &str) -> Option<String> {
+    let mut lines: Vec<String> = script.split_inclusive('\n').map(String::from).collect();
+    let first = lines.iter().position(|l| l.starts_with("LD_LIBRARY_PATH=") && l.trim_end().ends_with('\\'))?;
+    let assigned = lines[first..].iter().take_while(|l| l.starts_with("LD_") && l.trim_end().ends_with('\\')).count();
+    let command = lines.get(first + assigned)?.strip_prefix("nohup /").map(|rest| format!("/{rest}"))?;
+    lines[first + assigned] = command;
+    lines[first] = format!("nohup env {}", lines[first]);
+    Some(lines.concat())
+}
+
+fn mend_file(path: &Path) -> std::io::Result<()> {
+    match mended(&std::fs::read_to_string(path)?) {
+        Some(text) => replace_script(path, &text),
+        None => Ok(()),
+    }
 }
 
 /// Замена целиком: оборванная запись не должна оставить Soloist без `start.sh`. Внутри ключ, поэтому 0700.

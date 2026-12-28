@@ -1285,7 +1285,7 @@ fn in_order(req: &Req) -> bool {
 }
 
 /// Следит за Soloist, пока жив плагин.
-async fn watch_soloist(state: Arc<Mutex<Shared>>, addr: String, core: HostLink) {
+async fn watch_soloist(state: Arc<Mutex<Shared>>, addr: String, core: HostLink, login: Arc<Login>) {
     let mut wait = EVENTS_RETRY.0;
     loop {
         if let Some(mut events) = Events::open(&addr).await {
@@ -1294,6 +1294,8 @@ async fn watch_soloist(state: Arc<Mutex<Shared>>, addr: String, core: HostLink) 
                 let sh = state.lock().unwrap().clone();
                 sh.tell_playing(sp, &core).await;
             }
+        } else {
+            login.mend_soloist();
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(EVENTS_RETRY.1);
@@ -1430,7 +1432,7 @@ impl SpotifyPlugin {
         let st = state.clone();
         let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core)));
+        let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core, login.clone())));
         let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch };
         p.apply(settings, true);
         p

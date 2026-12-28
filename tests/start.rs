@@ -13,7 +13,7 @@ struct Stub {
 impl Stub {
     fn new(status: &str) -> Arc<Stub> {
         Arc::new(Stub {
-            state: Mutex::new(SpotState { status: status.into(), uri: "u1".into(), ..Default::default() }),
+            state: Mutex::new(SpotState { status: status.into(), uri: "u1".into(), title: "Песня".into(), ..Default::default() }),
             ops: Mutex::new(vec![]),
         })
     }
@@ -123,4 +123,118 @@ async fn liked_shuffle_flip_back_is_corrected_without_next() {
     );
     assert!(!s.state.lock().unwrap().shuffle);
     assert!(!ops.contains(&Op::Next));
+}
+
+/// Soloist, который применяет перемешивание не сразу: Play раньше времени идёт в прежнем режиме.
+struct SlowStub {
+    inner: Arc<Stub>,
+    set_at: Mutex<Option<tokio::time::Instant>>,
+    played: Mutex<Vec<bool>>,
+}
+impl Player for SlowStub {
+    fn now(&self) -> Pin<Box<dyn Future<Output = Option<SpotState>> + Send + '_>> {
+        self.inner.now()
+    }
+    fn cmd(&self, op: Op) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        match &op {
+            Op::Shuffle(on) => {
+                self.inner.state.lock().unwrap().shuffle = *on;
+                *self.set_at.lock().unwrap() = Some(tokio::time::Instant::now());
+            }
+            Op::Play(_) => {
+                let late = self.set_at.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(140));
+                self.played.lock().unwrap().push(late);
+            }
+            _ => {}
+        }
+        self.inner.cmd(op)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn play_waits_until_the_new_shuffle_mode_settles() {
+    for (was, too_early) in [(true, false), (false, true)] {
+        let s = Stub::new("playing");
+        s.state.lock().unwrap().shuffle = was;
+        let p = Arc::new(SlowStub { inner: s, set_at: Mutex::new(None), played: Mutex::new(vec![]) });
+        run_start(p.clone(), vec![Op::Shuffle(false), Op::Play(Some("c".into()))], Some(false)).await.unwrap();
+        // Режим не менялся — ждать нечего.
+        assert_eq!(*p.played.lock().unwrap(), [too_early], "было {was}");
+    }
+}
+
+/// Spotify помнит перемешивание каждого артиста: вернул его — включаем популярное заново.
+#[tokio::test(flavor = "current_thread")]
+async fn artist_restarts_when_spotify_brings_shuffle_back() {
+    let a = Op::Play(Some("spotify:artist:x".into()));
+    let s = Stub::new("playing");
+    let p = Arc::new(ShuffleStub { inner: s.clone(), after_play: true });
+    run_start(p, vec![Op::Shuffle(false), a.clone()], Some(false)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let ops = s.ops();
+    assert_eq!(ops[..4], [Op::Shuffle(false), a.clone(), Op::Shuffle(false), a.clone()]);
+    assert_eq!(ops.iter().filter(|o| **o == a).count(), 2, "перезапуск только один: {ops:?}");
+}
+
+/// Ассистент ещё говорит, музыка на паузе: не перебиваем его, включаем популярное потом.
+#[tokio::test(flavor = "current_thread")]
+async fn artist_restart_waits_for_the_assistant() {
+    let a = Op::Play(Some("spotify:artist:x".into()));
+    let s = Stub::new("paused");
+    let p = Arc::new(ShuffleStub { inner: s.clone(), after_play: true });
+    run_start(p, vec![Op::Shuffle(false), a.clone()], Some(false)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(s.ops(), vec![Op::Shuffle(false), a.clone(), Op::Shuffle(false)]);
+    s.state.lock().unwrap().status = "playing".into();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.ops().iter().filter(|o| **o == a).count(), 2);
+}
+
+/// Пока сверяли, попросили другое: не возвращаем артиста.
+#[tokio::test(flavor = "current_thread")]
+async fn artist_restart_gives_way_to_another_song() {
+    let a = Op::Play(Some("spotify:artist:x".into()));
+    let s = Stub::new("paused");
+    let p = Arc::new(ShuffleStub { inner: s.clone(), after_play: true });
+    run_start(p, vec![Op::Shuffle(false), a.clone()], Some(false)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    *s.state.lock().unwrap() = SpotState { status: "playing".into(), uri: "u2".into(), title: "Другая".into(), ..Default::default() };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(s.ops(), vec![Op::Shuffle(false), a, Op::Shuffle(false)]);
+}
+
+/// Лог 25.12: «мои лайки вперемешку» начинали играть и через 2 секунды перескакивали. Spotify помнит
+/// режим лайков и возвращает его; это видно ещё до звука, тогда и надо переключать.
+#[tokio::test(flavor = "current_thread")]
+async fn liked_shuffle_is_corrected_before_the_song_is_heard() {
+    let s = Stub::new("buffering");
+    let p = Arc::new(ShuffleStub { inner: s.clone(), after_play: false });
+    run_start(p, vec![Op::Shuffle(true), Op::Play(Some("c".into()))], Some(true)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.ops()[2..], [Op::Shuffle(true), Op::Next]);
+}
+
+/// Пока трек не назван или играет ещё прежний список, режиму верить нельзя: лишний Next — это скип.
+#[tokio::test(flavor = "current_thread")]
+async fn shuffle_is_not_judged_by_a_stale_state() {
+    for stale in [
+        SpotState { status: "playing".into(), uri: "u1".into(), ..Default::default() },
+        SpotState { status: "playing".into(), uri: "u1".into(), title: "Песня".into(), context: "прежний".into(), ..Default::default() },
+    ] {
+        let s = Stub::new("playing");
+        *s.state.lock().unwrap() = stale;
+        run_start(s.clone(), vec![Op::Shuffle(true), Op::Play(Some("c".into()))], Some(true)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(s.ops(), [Op::Shuffle(true), Op::Play(Some("c".into()))]);
+    }
+}
+
+/// Музыку поставили на паузу, чтобы ответить: `next` включил бы её поверх голоса.
+#[tokio::test(flavor = "current_thread")]
+async fn shuffle_correction_does_not_wake_paused_music() {
+    let s = Stub::new("paused");
+    let p = Arc::new(ShuffleStub { inner: s.clone(), after_play: false });
+    run_start(p, vec![Op::Shuffle(true), Op::Play(Some("c".into()))], Some(true)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(s.ops()[2..], [Op::Shuffle(true)]);
 }

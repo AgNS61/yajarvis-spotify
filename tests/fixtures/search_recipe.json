@@ -1,0 +1,136 @@
+{
+ "tracks": {
+  "items": [
+   {
+    "uri": "spotify:track:3pCJ4axHXwAIhBhPbgeK7V",
+    "name": "БОРЩ",
+    "artists": [
+     {
+      "name": "DedRock"
+     },
+     {
+      "name": "Nasty Rapchinsky"
+     },
+     {
+      "name": "Bassdrummer"
+     }
+    ]
+   },
+   {
+    "uri": "spotify:track:4pLO3ykEopm8QjefoavXDt",
+    "name": "БОРЩ",
+    "artists": [
+     {
+      "name": "DedRock"
+     },
+     {
+      "name": "Nasty Rapchinsky"
+     },
+     {
+      "name": "Bassdrummer"
+     }
+    ]
+   },
+   {
+    "uri": "spotify:track:4szTMNAHyArFfq3ZGAJiyF",
+    "name": "Чёрная смородина - Версия 2023",
+    "artists": [
+     {
+      "name": "СЕМЬ РОЗ"
+     }
+    ]
+   },
+   {
+    "uri": "spotify:track:1ZEfBOAwzFWQgexpC9lQRV",
+    "name": "Борислав",
+    "artists": [
+     {
+      "name": "РОДНАЯ РЕЧЬ"
+     }
+    ]
+   },
+   {
+    "uri": "spotify:track:2zbZZIb8vxDuch8AE5U2V8",
+    "name": "Призрачный бомбила",
+    "artists": [
+     {
+      "name": "The Road To Hogwarts"
+     }
+    ]
+   }
+  ]
+ },
+ "albums": {
+  "items": [
+   {
+    "uri": "spotify:album:5uMPd2NJs0aGfVKnpHkJV5",
+    "name": "Восточные сказки",
+    "artists": [
+     {
+      "name": "Блестящие"
+     }
+    ]
+   },
+   {
+    "uri": "spotify:album:6AAGeSwvd4iJ1ce1o8OGiK",
+    "name": "Глюк’oZa: Главные хиты",
+    "artists": [
+     {
+      "name": "Глюк'oZa"
+     }
+    ]
+   },
+   {
+    "uri": "spotify:album:2PKcniYZlfa4YPW7aXerZy",
+    "name": "Чудная долина",
+    "artists": [
+     {
+      "name": "Mr. Credo"
+     }
+    ]
+   },
+   {
+    "uri": "spotify:album:5W1bJVCk0nWsEUM9MwuOoM",
+    "name": "Чоботи",
+    "artists": [
+     {
+      "name": "Борис Сичевський"
+     }
+    ]
+   },
+   {
+    "uri": "spotify:album:4v2JOXZdVZGoxS9ZL5Ars8",
+    "name": "Зорепад",
+    "artists": [
+     {
+      "name": "MAX BARSKIH"
+     }
+    ]
+   }
+  ]
+ },
+ "artists": {
+  "items": [
+   {
+    "uri": "spotify:artist:2opmsDZroPap9ZNm7EmlnN",
+    "name": "Дилижанс"
+   },
+   {
+    "uri": "spotify:artist:7uH6CJjqK71HlHW4WHNAJg",
+    "name": "Verka Serduchka"
+   },
+   {
+    "uri": "spotify:artist:0NFPX1PX5EeOtPhUUbWAwW",
+    "name": "Aidamir Mugu"
+   },
+   {
+    "uri": "spotify:artist:5JqTYkY8E7ubUFVgRVS512",
+    "name": "Igor Krutoy"
+   },
+   {
+    "uri": "spotify:artist:63ZkjoVXJt868M1mJNgiNT",
+    "name": "Andrey Gubin"
+   }
+  ]
+ }
+}

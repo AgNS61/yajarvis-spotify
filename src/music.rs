@@ -196,6 +196,19 @@ const LIKED_KEYS: &[&str] = &["любим", "лайк", "понравивш"];
 const SHUFFLE_MARKERS: &[&str] = &["в случайном порядке", "вперемешку"];
 const PLAY_VERBS: &[&str] = &["включи", "включай", "поставь", "запусти", "сыграй", "вруби"];
 
+const ORDER_VERBS: &[&str] = &["играй", "найди"];
+/// Слова вопроса или рассказа: без глагола запуска такая фраза — не заказ музыки.
+const TALK: &[&str] = &[
+    "ты", "вы", "где", "что", "кто", "как", "когда", "почему", "зачем", "или", "ли", "какой", "какая", "какое", "какие",
+    "есть", "играет", "играют", "сейчас", "это",
+];
+
+/// Вопрос, а не просьба: «ты включил на ютубе или на спотифае». На него отвечает ассистент.
+fn is_talk(words: &[&str]) -> bool {
+    !words.iter().any(|w| PLAY_VERBS.contains(w) || ORDER_VERBS.contains(w))
+        && words.iter().any(|w| TALK.contains(w) || w.starts_with("включил") || w.starts_with("включен"))
+}
+
 /// Фраза без слов о перемешивании.
 fn strip_shuffle(text: &str) -> String {
     let mut t = format!(" {text} ");
@@ -277,6 +290,11 @@ pub fn control(text: &str) -> Option<Control> {
     CONTROLS.iter().find(|(words, _)| words.contains(&text)).map(|(_, c)| *c)
 }
 
+/// «Включи Моргенштерна вперемешку»: музыку назвали, найдёт и включит её модель.
+pub fn shuffles_named(text: &str) -> bool {
+    text.split_whitespace().any(|w| PLAY_VERBS.contains(&w)) && SHUFFLE_MARKERS.iter().any(|m| text.contains(m))
+}
+
 /// Разбор нормализованной фразы (нижний регистр, ё→е, без знаков). `None` — не наша.
 pub fn phrase(text: &str) -> Option<Phrase> {
     if SHUFFLE_ON.contains(&text) {
@@ -288,6 +306,9 @@ pub fn phrase(text: &str) -> Option<Phrase> {
     let mut words: Vec<&str> = text.split_whitespace().collect();
     let at = words.windows(2).position(|w| PREPS.contains(&w[0]) && NAMES.contains(&w[1]))?;
     words.drain(at..at + 2);
+    if is_talk(&words) {
+        return None;
+    }
     // «сделай громкость шесть и включи …»: просьба — после последнего глагола запуска.
     if let Some(i) = words.iter().rposition(|w| PLAY_VERBS.contains(w)) {
         words.drain(..=i);
@@ -519,6 +540,29 @@ mod tests {
         assert_eq!(control("предыдущая"), Some(Control::Prev));
         assert_eq!(control("что такое лайк"), None);
         assert_eq!(control("включи кино"), None);
+    }
+
+    /// Лог 25.12: вопрос «на чём играет» уходил в поиск и обрывал ответ Джарвиса.
+    #[test]
+    fn phrase_leaves_questions_to_the_assistant() {
+        for q in [
+            "сервис ты включил на ютубе или на спотифае",
+            "ты включил jarvis где ты включил на spotify",
+            "что играет на спотифае",
+            "какая песня сейчас играет в спотифае",
+            "почему ты не включил кино на спотифае",
+            "это включено на спотифае",
+            "ты можешь включить кино на спотифае",
+        ] {
+            assert_eq!(phrase(q), None, "{q}");
+        }
+    }
+
+    #[test]
+    fn phrase_with_a_play_verb_may_hold_question_words() {
+        assert_eq!(phrase("включи где ты на спотифае"), play(Want::Find(Kind::Any), "где ты"));
+        assert_eq!(phrase("ты включи кино на спотифае"), play(Want::Find(Kind::Any), "кино"));
+        assert_eq!(phrase("найди где ты на спотифае"), play(Want::Find(Kind::Any), "где ты"));
     }
 
     #[test]

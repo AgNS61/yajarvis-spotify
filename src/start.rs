@@ -8,8 +8,26 @@ use std::time::Duration;
 
 /// Потолок сверки перемешивания от Play.
 pub const MAX_RECHECK: Duration = Duration::from_secs(6);
-/// Моменты сверки перемешивания (от Play): Spotify может вернуть прежнее позже.
-pub const RECHECKS: [Duration; 3] = [Duration::from_millis(1000), Duration::from_millis(2500), Duration::from_millis(5000)];
+/// Моменты сверки перемешивания (от Play). Spotify помнит режим каждого списка и возвращает его вместе
+/// с первым треком, через 0,4–1,5 с. Первые сверки частые, чтобы поправить ещё до звука.
+pub const RECHECKS: [Duration; 11] = [
+    Duration::from_millis(300),
+    Duration::from_millis(450),
+    Duration::from_millis(600),
+    Duration::from_millis(800),
+    Duration::from_millis(1000),
+    Duration::from_millis(1300),
+    Duration::from_millis(1600),
+    Duration::from_millis(1900),
+    Duration::from_millis(2500),
+    Duration::from_millis(4000),
+    Duration::from_millis(5500),
+];
+
+/// Soloist меняет режим не сразу: Play следом за Shuffle ещё идёт в прежнем.
+const SETTLE: Duration = Duration::from_millis(150);
+/// Раньше этого прежний режим ещё может вернуться.
+const CALM_AFTER: Duration = Duration::from_millis(1900);
 
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -41,8 +59,17 @@ pub async fn run_start_with(
     want_shuffle: Option<bool>,
     checks: &[Duration],
 ) -> Result<(), String> {
+    // Артиста включают ради популярных треков: случайный первый трек надо переиграть.
+    let uri = ops.iter().find_map(|o| if let Op::Play(Some(u)) = o { Some(u.clone()) } else { None }).unwrap_or_default();
+    let artist = uri.starts_with("spotify:artist:").then(|| Op::Play(Some(uri.clone())));
+    let mut settle = false;
     for op in ops {
         let is_play = matches!(op, Op::Play(_));
+        if let Op::Shuffle(on) = op {
+            settle = p.now().await.is_some_and(|s| s.shuffle != on);
+        } else if is_play && settle {
+            tokio::time::sleep(SETTLE).await;
+        }
         if let Err(e) = p.cmd(op).await {
             if is_play {
                 return Err(e);
@@ -54,24 +81,45 @@ pub async fn run_start_with(
         tokio::spawn(async move {
             let began = tokio::time::Instant::now();
             let (mut first, mut good) = (true, 0);
+            // Случайный трек, вместо которого надо включить популярное.
+            let mut wrong: Option<String> = None;
             for at in checks {
                 tokio::time::sleep_until(began + at).await;
-                match p.now().await {
-                    Some(s) if !s.status.is_empty() && s.shuffle == want => {
-                        good += 1;
-                        if good >= 2 {
-                            return;
-                        }
+                // Трек ещё не назван или играет прежний список: режим пока не наш.
+                let ours = |s: &SpotState| {
+                    !s.status.is_empty() && !s.title.is_empty() && (s.context.is_empty() || s.context == uri)
+                };
+                let Some(s) = p.now().await.filter(ours) else {
+                    good = 0;
+                    continue;
+                };
+                if s.shuffle != want {
+                    good = 0;
+                    let _ = p.cmd(Op::Shuffle(want)).await;
+                    // На паузе трек не переключаем: Soloist заиграл бы поверх голоса ассистента.
+                    if want && first && s.status != "paused" {
+                        let _ = p.cmd(Op::Next).await;
                     }
-                    Some(s) if !s.status.is_empty() => {
-                        good = 0;
-                        let _ = p.cmd(Op::Shuffle(want)).await;
-                        if want && first {
-                            let _ = p.cmd(Op::Next).await;
-                        }
-                        first = false;
+                    if !want && first && artist.is_some() {
+                        tokio::time::sleep(SETTLE).await;
+                        wrong = Some(s.uri);
                     }
-                    _ => good = 0,
+                    first = false;
+                } else {
+                    good += 1;
+                }
+                if let (Some(uri), Some(play)) = (&wrong, &artist) {
+                    match p.now().await {
+                        Some(n) if n.uri != *uri => wrong = None,
+                        // На паузе ждём: музыку остановил ассистент, запуск перебил бы его.
+                        Some(n) if n.status == "playing" => {
+                            let _ = p.cmd(play.clone()).await;
+                            wrong = None;
+                        }
+                        _ => {}
+                    }
+                } else if good >= 2 && at >= CALM_AFTER {
+                    return;
                 }
             }
         });

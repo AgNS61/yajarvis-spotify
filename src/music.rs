@@ -324,7 +324,10 @@ const CONTROLS: &[(&[&str], Control)] = &[
         Control::What,
     ),
     (&["пауза", "поставь на паузу", "стоп", "останови", "останови музыку", "выключи музыку"], Control::Pause),
-    (&["продолжи", "продолжай", "играй дальше", "сними с паузы"], Control::Resume),
+    (
+        &["продолжи", "продолжай", "продолжи играть", "продолжай играть", "продолжи музыку", "продолжай музыку", "играй дальше", "сними с паузы"],
+        Control::Resume,
+    ),
     (
         &["дальше", "следующий", "следующая", "следующее", "следующий трек", "следующую", "пропусти", "переключи"],
         Control::Next,
@@ -652,7 +655,9 @@ mod tests {
         assert_eq!(control("что за песня"), Some(Control::What));
         assert_eq!(control("пауза"), Some(Control::Pause));
         assert_eq!(control("стоп"), Some(Control::Pause));
-        assert_eq!(control("продолжи"), Some(Control::Resume));
+        for go in ["продолжи", "продолжай", "продолжай играть", "продолжи музыку", "продолжай музыку", "играй дальше"] {
+            assert_eq!(control(go), Some(Control::Resume), "{go}");
+        }
         assert_eq!(control("дальше"), Some(Control::Next));
         assert_eq!(control("следующий трек"), Some(Control::Next));
         assert_eq!(control("назад"), Some(Control::Prev));

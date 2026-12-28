@@ -119,7 +119,14 @@ fn fail(e: &str) -> String {
     if web::is_refusal(e) {
         return format!("Spotify отказал: {e}.");
     }
-    format!("Spotify не ответил: {}.", short(e))
+    let fix = if web::needs_login(e) {
+        "Войдите ещё раз"
+    } else if e == web::BAD_KEYS {
+        "Проверьте их"
+    } else {
+        return format!("Spotify не ответил: {}.", short(e));
+    };
+    format!("{}. {fix}: в панели откройте Настройки, Плагины, Spotify.", e.replacen("вход", "Вход", 1))
 }
 
 /// Пустое любимое — не сбой Spotify.
@@ -1393,6 +1400,7 @@ pub struct SpotifyPlugin {
     state: Arc<Mutex<Shared>>,
     login: Arc<Login>,
     server: Mutex<Option<(u16, tokio::task::JoinHandle<()>)>>,
+    core: Option<HostLink>,
     watch: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -1421,14 +1429,22 @@ impl SpotifyPlugin {
         let st = state.clone();
         let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        let watch = core.map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core)));
-        let p = SpotifyPlugin { state, login, server: Mutex::new(None), watch };
+        let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core)));
+        let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch };
         p.apply(settings, true);
         p
     }
 
     fn shared(&self) -> Shared {
         self.state.lock().unwrap().clone()
+    }
+
+    /// Договорить и закончить разговор: пока он открыт, музыка стоит на паузе. После `play_music` ядро делает это
+    /// само, а после инструмента плагина ждёт продолжения. До YaJarvis 0.11.6 вызова нет, и всё идёт по-старому.
+    fn close_dialog(core: Option<HostLink>) {
+        if let Some(core) = core {
+            tokio::spawn(async move { core.call("dialog.close", json!({"now": false}), TELL_WAIT).await });
+        }
     }
 
     /// Подставляет новые настройки.
@@ -1508,7 +1524,7 @@ impl Plugin for SpotifyPlugin {
         if method == "event" {
             sh.dialog(params["type"].as_str().unwrap_or(""));
         }
-        let login = self.login.clone();
+        let (login, core) = (self.login.clone(), self.core.clone());
         let action = params.get("action").and_then(Value::as_str).unwrap_or("").to_string();
         let url = if method == "panel.action" && action == "login" { self.open_login() } else { None };
         Box::pin(async move {
@@ -1535,7 +1551,11 @@ impl Plugin for SpotifyPlugin {
                 "tool" if params["name"] == SHUFFLE_TOOL => {
                     let _turn = sh.orders.lock().await;
                     let on = params["arguments"]["on"].as_bool().unwrap_or(true);
-                    Ok(sh.shuffle(on).await.unwrap_or(NOTHING).into())
+                    let done = sh.shuffle(on).await;
+                    if done.is_some() {
+                        Self::close_dialog(core);
+                    }
+                    Ok(done.unwrap_or(NOTHING).into())
                 }
                 "command" => {
                     let text = params.as_str().unwrap_or("");
@@ -1561,7 +1581,8 @@ impl Plugin for SpotifyPlugin {
             "name": SHUFFLE_TOOL,
             "description": "Включить или выключить режим «вперемешку» для того, что уже играет в Spotify, не меняя музыку. \
                 Вызывай, когда просят «вперемешку», «перемешай», «включи режим вперемешку», «в случайном порядке», «по порядку», \
-                «выключи перемешивание» и не называют, что включить. play_music и «мои лайки» в этом случае не нужны.",
+                «выключи перемешивание» и не называют, что включить. play_music и «мои лайки» в этом случае не нужны. \
+                Ответь одним-двумя словами: разговор после этого закончится.",
             "parameters": {
                 "type": "object",
                 "properties": {"on": {"type": "boolean", "description": "true — вперемешку, false — по порядку"}},

@@ -611,6 +611,25 @@ async fn silent_music_is_restarted() {
     p.finish().await;
 }
 
+/// Журнал 28.12, 17:21: после «перемешай» музыка стояла ещё 3–11 секунд, разговор ждал продолжения.
+#[tokio::test(flavor = "current_thread")]
+async fn conversation_ends_after_shuffle() {
+    let mut p = harness::start("shuffleend", None).await;
+    let shuffle = |on: bool| json!({"name": "spotify_shuffle", "arguments": {"on": on}});
+    assert_eq!(p.call("tool", shuffle(true)).await, "Spotify сейчас ничего не играет.");
+    p.listen(200).await;
+    assert!(p.told.is_empty(), "не вышло — человек может переспросить: {:?}", p.told);
+    p.playing();
+    ms(1600).await;
+    for (on, said) in [(true, "Перемешал."), (false, "Включил по порядку.")] {
+        let answer = p.call("tool", shuffle(on)).await;
+        assert!(answer.as_str().unwrap().starts_with(said), "{answer}");
+        p.listen(200).await;
+        assert_eq!(p.told.pop().unwrap(), ("dialog.close".to_string(), json!({"now": false})));
+    }
+    p.finish().await;
+}
+
 /// Журнал 28.12, 17:03: «Алиса, дальше» переключали и мост Soloist, и Джарвис, который услышал то же слово.
 #[tokio::test(flavor = "current_thread")]
 async fn next_for_alice_is_left_to_her() {
@@ -1368,7 +1387,7 @@ fn settings_json_is_valid_manifest() {
     }
     assert_eq!(m["api"], 2);
     // Право нужно, чтобы сообщать ядру «играет Spotify»; сам звук через ядро не идёт.
-    assert_eq!(m["permissions"], json!(["music.pcm"]));
+    assert_eq!(m["permissions"], json!(["music.pcm", "dialog"]));
     assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools", "events"]));
     // Настраивать нечего: вход и ключи — в мастере, который открывает кнопка карточки.
     assert_eq!(m["settings"], json!([]));
@@ -1748,4 +1767,36 @@ async fn band_is_found_by_the_word_band() {
     let r = p.music("play", json!({"query": "группа крови"})).await;
     assert_eq!(r["value"]["ID"], "spotify:track:blood", "{r}");
     p.finish().await;
+}
+
+/// Причину отказа Джарвис говорит словами, а не «spotify token: HTTP 400».
+#[tokio::test(flavor = "current_thread")]
+async fn trouble_with_the_login_is_said_in_words() {
+    let cases = [
+        ("invalid_grant", "Вход в Spotify устарел. Войдите ещё раз: в панели откройте Настройки, Плагины, Spotify."),
+        ("invalid_client", "Spotify не принимает ключи приложения. Проверьте их: в панели откройте Настройки, Плагины, Spotify."),
+    ];
+    for (error, said) in cases {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = server.accept().await {
+                let _ = s.read(&mut [0; 4096]).await;
+                let mut rest = Vec::new();
+                let body = json!({"error": error}).to_string();
+                let reply = format!("HTTP/1.1 400 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(reply.as_bytes()).await;
+                // Запрос мог прийти двумя частями: закрыть, не дочитав, значит оборвать и ответ.
+                let _ = s.shutdown().await;
+                let _ = s.read_to_end(&mut rest).await;
+            }
+        });
+        let keys = json!({"liked_uri": "", "client_id": "id", "client_secret": "secret", "refresh_token": "refresh"});
+        let mut p = harness::start_env(error, None, keys, &[("JARVIS_SPOTIFY_API", url)]).await;
+        p.playing();
+        assert_eq!(p.music("play_liked", json!({"shuffle": false})).await["error"], said);
+        assert_eq!(p.music("like", json!({"on": true, "id": "spotify:track:T1"})).await["error"], said);
+        p.finish().await;
+    }
 }

@@ -15,7 +15,8 @@
     "events"
   ],
   "permissions": [
-    "music.pcm"
+    "music.pcm",
+    "dialog"
   ],
   "main": "spotify-plugin",
   "min_core": "0.11.3",

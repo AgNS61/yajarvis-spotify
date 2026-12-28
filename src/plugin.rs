@@ -381,8 +381,10 @@ impl Shared {
                 Ok(u) => (u, "Любимое".to_string(), Some(want == Want::LikedShuffle)),
                 Err(e) => return Err(liked_fail(&e)),
             },
-            Want::Music => match web::liked_uri(&c.keys, &c.store).await {
-                Ok(u) => (u, "Любимое".to_string(), Some(true)),
+            // Без входа в аккаунт рекомендовать не по чему: любимое из настроек.
+            Want::Music if !c.keys.has_user() => (c.keys.liked_uri.clone(), "Любимое".to_string(), Some(true)),
+            Want::Music => match web::wave_uri(&c.keys, &c.store).await {
+                Ok(u) => (u, "Рекомендации".to_string(), None),
                 // Лайков ещё нет, но музыку просили любую.
                 Err(e) => match self.biggest_playlist().await.filter(|_| e == web::EMPTY_LIKED) {
                     Some((uri, title)) => (uri, title, Some(true)),

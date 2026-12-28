@@ -1744,14 +1744,20 @@ async fn slow_playlists_are_waited_for() {
     p.finish().await;
 }
 
-/// «Включи музыку» — любимое вперемешку, а не песня со словом «музыка».
+/// «Включи музыку» — рекомендации, а не песня со словом «музыка».
 #[tokio::test(flavor = "current_thread")]
-async fn plain_music_plays_the_liked_tracks() {
+async fn plain_music_plays_recommendations() {
     let mut p = fake_spotify::plug("plain", true).await;
     for args in [json!({"query": "музыка"}), json!({"query": "что угодно", "autoplay": true})] {
         let r = p.music("play", args).await;
-        assert_eq!(r["value"]["ID"], "spotify:user:me:collection", "{r}");
+        assert_eq!((&r["value"]["ID"], &r["value"]["Title"]), (&json!("spotify:station:track:liked1"), &json!("Рекомендации")), "{r}");
     }
+    p.finish().await;
+    // Без входа в аккаунт рекомендовать не по чему: любимое из настроек.
+    let mut p = harness::start("plain-conf", None).await;
+    let r = p.music("play", json!({"query": "музыка"})).await;
+    assert_eq!(r["value"]["ID"], LIKED, "{r}");
+    assert_eq!(p.wait_log(2).await, ["shuffle on", format!("play {LIKED}").as_str()]);
     p.finish().await;
 }
 

@@ -23,7 +23,9 @@ async fn spotify(total: Option<u32>) -> Base {
                     (_, None) => (500, "{}".to_string()),
                 };
                 let reply = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                let _ = s.write_all(reply.as_bytes()).await;
+                let _ = s.write_all(reply.as_bytes()).await; // Запрос мог прийти двумя частями: закрыть, не дочитав, значит оборвать и ответ.
+                let _ = s.shutdown().await;
+                let _ = s.read_to_end(&mut Vec::new()).await;
             });
         }
     });
@@ -82,7 +84,9 @@ async fn refusal_by_country_is_named() {
                     (403, body)
                 };
                 let reply = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                let _ = s.write_all(reply.as_bytes()).await;
+                let _ = s.write_all(reply.as_bytes()).await; // Запрос мог прийти двумя частями: закрыть, не дочитав, значит оборвать и ответ.
+                let _ = s.shutdown().await;
+                let _ = s.read_to_end(&mut Vec::new()).await;
             }
         });
         let base = Base { accounts: at.clone(), api: at };

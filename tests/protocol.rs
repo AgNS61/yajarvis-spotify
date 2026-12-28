@@ -440,6 +440,33 @@ async fn command_sees_spotify_started_from_the_phone() {
     p.finish().await;
 }
 
+/// Issue 1: Spotify играет на телевизоре. Это не наша музыка: паузу под голос ставить нечему.
+#[tokio::test(flavor = "current_thread")]
+async fn music_on_another_device_is_left_alone() {
+    let mut p = harness::start("elsewhere", None).await;
+    p.playing();
+    assert_eq!(p.music("state", json!(null)).await["state"]["playing"], true);
+    // Перевели на телевизор: Soloist всё ещё пишет «играет», но активен не он.
+    let now = std::fs::read_to_string(p.solo.join("now.json")).unwrap();
+    std::fs::write(p.solo.join("now.json"), now.replacen("\"status\":\"playing\"", "\"status\":\"playing\",\"is_active\":false", 1)).unwrap();
+    ms(1000).await;
+    p.music("state", json!(null)).await;
+    ms(300).await;
+    let st = p.music("state", json!(null)).await["state"].clone();
+    assert_eq!((&st["active"], &st["playing"]), (&json!(false), &json!(false)), "{st}");
+    // Ядро останавливает источник, когда включают другой: телевизор при этом не замолкает.
+    p.music("stop", json!(null)).await;
+    p.music("pause", json!(null)).await;
+    ms(300).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    // А явная просьба до него доходит.
+    assert_eq!(p.call("command", json!("дальше")).await, json!(null), "ядро ещё следит за нами: ответит само");
+    ms(4100).await;
+    assert_eq!(p.call("command", json!("дальше")).await, json!({"handled": true, "answer": "Переключаю."}));
+    assert_eq!(p.wait_log(1).await, ["next"]);
+    p.finish().await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn service_phrase_answers_at_once_with_state() {
     let mut p = harness::start("cmdliked", None).await;

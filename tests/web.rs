@@ -65,3 +65,33 @@ async fn empty_liked_leaves_no_recommendations() {
     let base = spotify(Some(0)).await;
     assert_eq!(web::wave_uri_at(&base, &keys(), &store("wave")).await, Err(web::EMPTY_LIKED.to_string()));
 }
+
+/// Issue 2: токен обновляется, а сам Spotify отказывает по стране. Входить заново бесполезно.
+#[tokio::test(flavor = "current_thread")]
+async fn refusal_by_country_is_named() {
+    for body in ["Spotify is unavailable in this country", r#"{"error":{"status":403,"message":"Spotify is unavailable in this country"}}"#] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let (code, body) = if String::from_utf8_lossy(&buf[..n]).contains("/api/token") {
+                    (200, r#"{"access_token":"at","expires_in":3600}"#)
+                } else {
+                    (403, body)
+                };
+                let reply = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        });
+        let base = Base { accounts: at.clone(), api: at };
+        let why = "колонка выходит в интернет из страны, где Spotify не работает";
+        assert_eq!(web::me_name(&keys(), &base, &store("country")).await.unwrap_err(), why);
+        assert_eq!(web::liked_uri_at(&base, &keys(), &store("country")).await.unwrap_err(), why);
+        assert_eq!(web::wave_uri_at(&base, &keys(), &store("country")).await.unwrap_err(), why);
+        assert_eq!(web::search_at(&base, &keys(), "кино", spotify_core::pick::Kind::Any).await.unwrap_err(), why);
+        assert!(web::is_refusal(why));
+    }
+    assert!(!web::is_refusal("HTTP 403"));
+}

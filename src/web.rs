@@ -128,6 +128,26 @@ struct Reply {
     body: String,
 }
 
+/// Отказы, при которых входить заново бесполезно: что пишет Spotify и что это значит.
+const REFUSALS: [(&str, &str); 4] = [
+    ("unavailable in this country", "колонка выходит в интернет из страны, где Spotify не работает"),
+    ("not registered", "аккаунта нет в списке User Management вашего приложения Spotify"),
+    ("not be registered", "аккаунта нет в списке User Management вашего приложения Spotify"),
+    ("premium subscription required", "владельцу приложения Spotify нужна подписка Premium"),
+];
+
+/// Понятная причина отказа, а если её нет — код HTTP.
+fn refused(what: &str, r: &Reply) -> String {
+    let body = r.body.to_lowercase();
+    let known = REFUSALS.iter().find(|(said, _)| r.status == 403 && body.contains(said));
+    known.map_or_else(|| format!("{what}HTTP {}", r.status), |(_, why)| why.to_string())
+}
+
+/// Spotify ответил и отказал: дело не во входе и не в связи.
+pub fn is_refusal(e: &str) -> bool {
+    REFUSALS.iter().any(|(_, why)| *why == e)
+}
+
 fn http(method: &str, url: &str, auth: &str, form: Option<&[(&str, &str)]>) -> Result<Reply, String> {
     let req = ureq::request(method, url).timeout(HTTP_TIMEOUT).set("Authorization", auth);
     let res = match form {
@@ -268,7 +288,7 @@ pub fn parse_display_name(v: &Value) -> Option<String> {
 
 fn me_reply(r: Reply) -> Result<String, String> {
     if !(200..300).contains(&r.status) {
-        return Err(format!("HTTP {}", r.status));
+        return Err(refused("", &r));
     }
     let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
     parse_display_name(&v).ok_or_else(|| "нет имени".to_string())
@@ -333,7 +353,7 @@ pub async fn check_app(base: &Base, keys: &Keys) -> Result<bool, String> {
 pub async fn user_get(keys: &Keys, base: &Base, store_path: &Path, url: String) -> Result<Value, (u16, String)> {
     let r = user_call(keys, base, store_path, "GET", url).await.map_err(|e| (0, e))?;
     if !(200..300).contains(&r.status) {
-        return Err((r.status, format!("HTTP {}", r.status)));
+        return Err((r.status, refused("", &r)));
     }
     serde_json::from_str(&r.body).map_err(|_| (0, "ответ не разобрать".to_string()))
 }
@@ -352,7 +372,7 @@ pub async fn app_get(keys: &Keys, base: &Base, url: String) -> Result<Value, Str
             continue;
         }
         if !(200..300).contains(&r.status) {
-            return Err(format!("spotify search: HTTP {}", r.status));
+            return Err(refused("spotify search: ", &r));
         }
         return serde_json::from_str(&r.body).map_err(|_| "spotify search: ответ не разобрать".to_string());
     }
@@ -362,7 +382,7 @@ pub async fn app_get(keys: &Keys, base: &Base, url: String) -> Result<Value, Str
 pub async fn like(keys: &Keys, uri: &str, on: bool, store_path: &Path) -> Result<(), String> {
     let base = Base::default();
     let r = user_call(keys, &base, store_path, if on { "PUT" } else { "DELETE" }, library_url(&base.api, uri)).await?;
-    if (200..300).contains(&r.status) { Ok(()) } else { Err(format!("spotify library: HTTP {}", r.status)) }
+    if (200..300).contains(&r.status) { Ok(()) } else { Err(refused("spotify library: ", &r)) }
 }
 
 pub async fn liked_uri(keys: &Keys, store_path: &Path) -> Result<String, String> {
@@ -382,7 +402,7 @@ pub async fn liked_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result
     }
     let r = user_call(keys, base, store_path, "GET", format!("{}/v1/me", base.api)).await?;
     if !(200..300).contains(&r.status) {
-        return Err(format!("spotify me: HTTP {}", r.status));
+        return Err(refused("spotify me: ", &r));
     }
     let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify me: ответ не разобрать".to_string())?;
     parse_me(&v).ok_or_else(|| "spotify me: нет id".to_string())
@@ -404,7 +424,7 @@ pub async fn wave_uri(keys: &Keys, store_path: &Path) -> Result<String, String> 
 pub async fn wave_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result<String, String> {
     let r = user_call(keys, base, store_path, "GET", tracks_url(&base.api, 1, 0)).await?;
     if !(200..300).contains(&r.status) {
-        return Err(format!("spotify tracks: HTTP {}", r.status));
+        return Err(refused("spotify tracks: ", &r));
     }
     let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify tracks: ответ не разобрать".to_string())?;
     let total = parse_total(&v);
@@ -414,7 +434,7 @@ pub async fn wave_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result<
     let off = random_u64() % total;
     let r = user_call(keys, base, store_path, "GET", tracks_url(&base.api, 1, off)).await?;
     if !(200..300).contains(&r.status) {
-        return Err(format!("spotify tracks: HTTP {}", r.status));
+        return Err(refused("spotify tracks: ", &r));
     }
     let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify tracks: ответ не разобрать".to_string())?;
     parse_track_id(&v).map(|id| wave_from_id(&id)).ok_or_else(|| "spotify tracks: нет трека".to_string())

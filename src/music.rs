@@ -126,6 +126,8 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
         return json!({"playing": true, "active": true, "paused": false, "repeat": false,
             "cur": {"Title": what}, "pos": 0.0, "status": format!("Включаю {what}")});
     }
+    // Чужая музыка для ядра не играет: иначе оно ставило бы её на паузу, а потом включало уже здесь.
+    let sp = sp.filter(|s| s.status != "playing" || !s.elsewhere);
     let idle = json!({"playing": false, "active": false, "paused": false, "repeat": false, "cur": null, "pos": 0.0, "status": ""});
     match sp {
         // Остановленный Spotify остаётся источником на паузе: ядро опрашивает только активный
@@ -147,7 +149,7 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
 /// `liked` — известные лайки (uri): по ним панель рисует сердечки. `None` — вход не выполнен.
 pub fn snapshot(sp: Option<&SpotState>, v: &View, liked: Option<&[String]>, next: &[Value]) -> Value {
     let r = remote(sp, v);
-    let sp = sp.filter(|_| v.starting.is_none());
+    let sp = sp.filter(|s| v.starting.is_none() && (s.status != "playing" || !s.elsewhere));
     // На повторе следующим будет этот же трек, а не то, что стоит за ним в плейлисте.
     let again = sp.filter(|s| s.repeat == "track").map(track);
     let next = again.as_ref().map_or(next, std::slice::from_ref);

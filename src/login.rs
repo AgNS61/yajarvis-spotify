@@ -505,7 +505,19 @@ pub enum Flash {
 pub enum Who {
     Known(String),
     Unknown,
-    Failed,
+    /// Spotify вход не подтвердил: причина из `web`.
+    Failed(String),
+}
+
+/// Что сказать о неподтверждённом входе и поможет ли войти ещё раз.
+fn not_confirmed(e: &str) -> (String, bool) {
+    if web::is_refusal(e) {
+        (format!("Вход сохранён, но Spotify отказал: {e}. Входить ещё раз не нужно."), false)
+    } else if e.contains("HTTP 400") || e.contains("HTTP 401") {
+        ("Вход сохранён, но Spotify его не подтвердил. Войдите ещё раз.".into(), true)
+    } else {
+        (format!("Вход сохранён, но проверить его не удалось: {e}. Попробуйте позже."), false)
+    }
 }
 
 /// Состояние Soloist на колонке.
@@ -624,7 +636,7 @@ pub fn render(v: &View) -> String {
     tab(&mut o, Step::App, step, "2. Приложение", if v.links.is_some() { ("yes", "✓ ключи есть") } else { ("no", "нужны ключи") });
     let login = match &v.logged {
         None => ("no", "не выполнен"),
-        Some(Who::Failed) => ("no", "не подтверждён"),
+        Some(Who::Failed(_)) => ("no", "не подтверждён"),
         Some(_) => ("yes", "✓ выполнен"),
     };
     tab(&mut o, Step::Login, step, "3. Вход", login);
@@ -761,6 +773,11 @@ fn login_step(o: &mut String, v: &View, csrf: &str, logged: bool) {
         o.push_str("<h2>Сначала нужны ключи</h2><p class=lead>Вход работает через ваше приложение Spotify. Создайте его на предыдущем шаге.</p><p><a class=btn href=\"/?step=app\">К ключам приложения</a></p>");
         return;
     };
+    let failed = match &v.logged {
+        Some(Who::Failed(why)) => Some(not_confirmed(why)),
+        _ => None,
+    };
+    let folded = logged || failed.as_ref().is_some_and(|(_, relogin)| !relogin);
     if logged {
         o.push_str("<h2>Вход выполнен</h2>");
         if let Some(Who::Known(n)) = &v.logged {
@@ -772,11 +789,14 @@ fn login_step(o: &mut String, v: &View, csrf: &str, logged: bool) {
             "<p class=lead>Музыка заиграет, когда будет готов плеер.</p><p><a class=btn href=\"/?step=soloist\">К плееру</a></p>"
         });
         o.push_str("<details><summary>Войти ещё раз или другим аккаунтом</summary>");
+    } else if let Some((why, relogin)) = failed {
+        o.push_str(if relogin { "<h2>Войдите в Spotify</h2>" } else { "<h2>Вход не проверен</h2>" });
+        o.push_str(&format!("<div class=\"msg bad\">{}</div>", e(&why)));
+        if !relogin {
+            o.push_str("<details><summary>Войти ещё раз или другим аккаунтом</summary>");
+        }
     } else {
         o.push_str("<h2>Войдите в Spotify</h2>");
-        if matches!(v.logged, Some(Who::Failed)) {
-            o.push_str("<div class=\"msg bad\">Вход сохранён, но Spotify его не подтвердил. Войдите ещё раз.</div>");
-        }
     }
     if v.own_app {
         o.push_str(&format!(
@@ -793,7 +813,7 @@ fn login_step(o: &mut String, v: &View, csrf: &str, logged: bool) {
             e(&l.bridge)
         ));
     }
-    if logged {
+    if folded {
         o.push_str("</details>");
     }
     if v.sources.refresh_token == Source::Panel {
@@ -834,7 +854,7 @@ pub struct Login {
     base: Base,
     csrf: String,
     sessions: Mutex<Sessions>,
-    name: Mutex<Option<(Result<String, ()>, Instant)>>,
+    name: Mutex<Option<(Result<String, String>, Instant)>>,
     /// Видит ли плагин Soloist: без него вход удастся, а музыка не заиграет.
     player: Mutex<Player>,
     /// Установка Soloist по кнопке мастера.
@@ -910,7 +930,7 @@ impl Login {
         }
         Some(match self.name.lock().unwrap().as_ref() {
             Some((Ok(n), _)) => Who::Known(n.clone()),
-            Some((Err(()), _)) => Who::Failed,
+            Some((Err(e), _)) => Who::Failed(e.clone()),
             None => Who::Unknown,
         })
     }
@@ -923,10 +943,7 @@ impl Login {
             return;
         }
         let r = tokio::time::timeout(ME_TIMEOUT, web::me_name(&keys, &self.base, &self.store())).await;
-        let v = match r {
-            Ok(Ok(n)) => Ok(n),
-            _ => Err(()),
-        };
+        let v = r.unwrap_or_else(|_| Err("Spotify долго не отвечает".into()));
         *self.name.lock().unwrap() = Some((v, Instant::now()));
     }
 
@@ -1090,6 +1107,11 @@ impl Login {
                 *self.name.lock().unwrap() = Some((Ok(name.clone()), Instant::now()));
                 Flash::Ok(format!("Готово! Вход выполнен как {name}.{tail}"))
             }
+            Err(e) if web::is_refusal(&e) => {
+                let (why, _) = not_confirmed(&e);
+                *self.name.lock().unwrap() = Some((Err(e), Instant::now()));
+                Flash::Err(why)
+            }
             Err(_) => Flash::Ok(format!("Готово! Вход выполнен.{tail}")),
         }
     }
@@ -1108,7 +1130,8 @@ impl Login {
                         format!("Вход выполнен: {n} (из настроек Soloist). Если не видны плейлисты, войдите ещё раз.")
                     }
                     Some(Who::Known(n)) => format!("Вход выполнен: {n}."),
-                    Some(_) => "Вход сохранён, но Spotify его не подтвердил. Попробуйте войти ещё раз.".to_string(),
+                    Some(Who::Failed(why)) => not_confirmed(&why).0,
+                    Some(Who::Unknown) => "Вход сохранён, но Spotify его ещё не подтвердил.".to_string(),
                 };
                 match &*self.player.lock().unwrap() {
                     Player::Missing if self.setup.expiry() == Expiry::Over => format!("{login} У плеера Soloist истёк срок: нажмите «Настроить Spotify» и обновите его."),
@@ -1570,7 +1593,11 @@ mod tests {
     fn done_page_names_the_account_and_escapes_it() {
         let h = view(Player::Ready, true, true, Some(Who::Known("<script>alert(1)</script>".into())));
         assert!(h.contains("Вход выполнен") && h.contains("&lt;script&gt;alert(1)") && !h.contains("<script>"));
-        assert!(view(Player::Ready, true, true, Some(Who::Failed)).contains("не подтвердил"));
+        let failed = |why: &str| view(Player::Ready, true, true, Some(Who::Failed(why.into())));
+        assert!(failed("spotify token: HTTP 400").contains("не подтвердил. Войдите ещё раз."));
+        let country = failed("колонка выходит в интернет из страны, где Spotify не работает");
+        assert!(country.contains("Spotify отказал: колонка выходит") && country.contains("Входить ещё раз не нужно") && !country.contains("Войдите в Spotify"));
+        assert!(failed("нет связи со Spotify").contains("Попробуйте позже"));
     }
 
     #[test]

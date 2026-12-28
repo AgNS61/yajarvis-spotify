@@ -105,6 +105,9 @@ fn short(e: &str) -> String {
 }
 
 fn fail(e: &str) -> String {
+    if web::is_refusal(e) {
+        return format!("Spotify отказал: {e}.");
+    }
     format!("Spotify не ответил: {}.", short(e))
 }
 
@@ -625,7 +628,7 @@ impl Shared {
 
     /// Spotify молчит, и ничего не меняется: опрашивать его часто незачем.
     fn idle(&self, sp: Option<&SpotState>) -> bool {
-        sp.is_none_or(|sp| sp.status != "playing")
+        sp.is_none_or(|sp| sp.status != "playing" || sp.elsewhere)
             && self.pausing.lock().unwrap().is_none()
             && { let f = self.flags.lock().unwrap(); f.starting.is_none() && f.held.is_none() }
     }
@@ -642,7 +645,7 @@ impl Shared {
             && let Some(sp) = seen.sp.as_mut()
         {
             // Музыка ждёт конца речи. Для ядра она уже играет, иначе оно не пришлёт громкость.
-            sp.status = "playing".into();
+            (sp.status, sp.elsewhere) = ("playing".into(), false);
         }
         let fresh_for = if self.idle(seen.sp.as_ref()) { IDLE_FRESH_FOR } else { FRESH_FOR };
         if seen.at.is_none_or(|t| t.elapsed() >= fresh_for) {
@@ -671,14 +674,19 @@ impl Shared {
     /// Поправить кэш сразу после команды, не дожидаясь опроса.
     fn assume(&self, status: &str) {
         if let Some(sp) = self.cache.seen.lock().unwrap().sp.as_mut() {
-            sp.status = status.into();
+            (sp.status, sp.elsewhere) = (status.into(), false);
         }
     }
 
     /// Команда Soloist в очередь. Ошибка — только если Soloist заведомо недоступен.
     async fn transport(&self, op: Op) -> Result<(), String> {
-        if let Some(e) = self.seen_fresh().await.err {
+        let seen = self.seen_fresh().await;
+        if let Some(e) = seen.err {
             return Err(e);
+        }
+        // Ядро ставит на паузу колонку, а не телевизор, на который перевели музыку.
+        if matches!(op, Op::Pause) && seen.sp.is_some_and(|sp| sp.elsewhere) {
+            return Ok(());
         }
         match &op {
             Op::Pause => {
@@ -700,8 +708,9 @@ impl Shared {
     /// Следующий или предыдущий трек. С паузы — ещё и включить: ядро 0.11 ставит паузу само, пока
     /// слушает «следующий», а после смены трека музыку уже не возвращает.
     async fn skip(&self, op: Op) -> Result<(), String> {
-        let paused = self.flags.lock().unwrap().paused
-            || self.seen_fresh().await.sp.is_some_and(|sp| sp.status == "paused");
+        let sp = self.seen_fresh().await.sp;
+        let paused = sp.as_ref().is_some_and(|sp| sp.status == "paused")
+            || (self.flags.lock().unwrap().paused && !sp.is_some_and(|sp| sp.elsewhere));
         if paused { self.sound(vec![op, Op::Resume]).await } else { self.transport(op).await }
     }
 
@@ -780,7 +789,7 @@ impl Shared {
         // Запуск закончен, когда Soloist играет его (трек или контекст), или по времени.
         let done = f.held.is_none() && f.starting.as_ref().is_some_and(|s| {
             s.at.elapsed() >= s.patience
-                || sp.is_some_and(|sp| sp.status == "playing" && (sp.uri == s.uri || sp.context == s.uri))
+                || sp.is_some_and(|sp| sp.status == "playing" && !sp.elsewhere && (sp.uri == s.uri || sp.context == s.uri))
         });
         if done {
             f.starting = None;
@@ -1013,6 +1022,7 @@ impl Shared {
             return None;
         }
         sp.status = if c == Control::Pause { "paused" } else { "playing" }.into();
+        let elsewhere = std::mem::take(&mut sp.elsewhere);
         let state = music::remote(Some(&sp), &self.view(Some(&sp)));
         if state["active"] != true {
             return None;
@@ -1048,7 +1058,12 @@ impl Shared {
                 "Назад.".into()
             }
         };
-        Some(json!({"handled": true, "answer": answer, "state": state}))
+        let mut done = json!({"handled": true, "answer": answer});
+        // Играет другое устройство: на самой колонке для ядра по-прежнему тихо.
+        if !elsewhere {
+            done["state"] = state;
+        }
+        Some(done)
     }
 
     /// Перемешать то, что играет, не трогая сам трек. `None` — Spotify не играет, и просьба не наша.

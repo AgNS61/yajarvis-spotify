@@ -31,6 +31,8 @@ pub struct SpotState {
     pub repeat: String,
     /// Догружает трек или ждёт конца звука. `status` при этом `playing`.
     pub buffering: bool,
+    /// Играет другое устройство (телефон, телевизор), а Soloist только показывает, что именно.
+    pub elsewhere: bool,
 }
 
 /// Разбор `soloist ctl now --json`. Мусор и состояние без трека — `None`.
@@ -95,6 +97,7 @@ pub(crate) fn parse_state(v: &Value) -> Option<SpotState> {
         shuffle: v.pointer("/options/shuffle").and_then(Value::as_bool).unwrap_or(false),
         repeat: v.pointer("/options/repeat").and_then(Value::as_str).unwrap_or("off").to_string(),
         buffering: v.get("status").and_then(Value::as_str) == Some("buffering"),
+        elsewhere: v.get("is_active").and_then(Value::as_bool) == Some(false),
     })
 }
 
@@ -105,7 +108,7 @@ impl SpotState {
     pub fn repeat_at_end(&self) -> bool {
         let (pos, dur) = (self.pos_ms, self.dur_ms);
         let at_end = (self.buffering && pos + 3500 >= dur) || pos >= dur;
-        self.status == "playing" && self.repeat == "track" && dur > 0 && at_end && pos < dur + 30_000
+        self.status == "playing" && !self.elsewhere && self.repeat == "track" && dur > 0 && at_end && pos < dur + 30_000
     }
 }
 

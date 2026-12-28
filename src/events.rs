@@ -47,7 +47,7 @@ impl Events {
     pub async fn playing(&mut self) -> Option<SpotState> {
         loop {
             let text = self.message().await?;
-            if let Some(sp) = parse(&text).filter(|sp| sp.status == "playing") {
+            if let Some(sp) = parse(&text).filter(|sp| sp.status == "playing" && !sp.elsewhere) {
                 return Some(sp);
             }
         }

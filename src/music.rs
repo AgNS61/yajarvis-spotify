@@ -146,6 +146,9 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
 pub fn snapshot(sp: Option<&SpotState>, v: &View, liked: Option<&[String]>, next: &[Value]) -> Value {
     let r = remote(sp, v);
     let sp = sp.filter(|_| v.starting.is_none());
+    // На повторе следующим будет этот же трек, а не то, что стоит за ним в плейлисте.
+    let again = sp.filter(|s| s.repeat == "track").map(track);
+    let next = again.as_ref().map_or(next, std::slice::from_ref);
     json!({
         "source": SOURCE_ID,
         "source_name": SOURCE_NAME,
@@ -203,9 +206,11 @@ const ORDER_VERBS: &[&str] = &["играй", "найди"];
 const TALK: &[&str] = &[
     "ты", "вы", "где", "что", "кто", "как", "когда", "почему", "зачем", "или", "ли", "какой", "какая", "какое", "какие",
     "есть", "играет", "играют", "сейчас", "это",
+    "просил", "просила", "говорил", "говорила", "сказал", "сказала", "хотел", "хотела",
 ];
 
-/// Вопрос, а не просьба: «ты включил на ютубе или на спотифае». На него отвечает ассистент.
+/// Вопрос или упрёк, а не просьба: «ты включил на ютубе или на спотифае», «я просил на спотифае».
+/// На них отвечает ассистент.
 fn is_talk(words: &[&str]) -> bool {
     !words.iter().any(|w| PLAY_VERBS.contains(w) || ORDER_VERBS.contains(w))
         && words.iter().any(|w| TALK.contains(w) || w.starts_with("включил") || w.starts_with("включен"))
@@ -432,6 +437,16 @@ mod tests {
     }
 
     #[test]
+    fn repeated_track_is_the_next_one_too() {
+        let next = [json!({"ID": "spotify:track:other"})];
+        let shown = |s: &SpotState| snapshot(Some(s), &View::default(), None, &next)["next"][0]["ID"].clone();
+        let mut s = sp("playing");
+        assert_eq!(shown(&s), "spotify:track:other");
+        s.repeat = "track".into();
+        assert_eq!(shown(&s), "spotify:track:abc");
+    }
+
+    #[test]
     fn snapshot_fields() {
         let v = snapshot(Some(&sp("playing")), &View::default(), Some(&[]), &[]);
         assert_eq!(v["source"], "spotify");
@@ -573,6 +588,8 @@ mod tests {
     #[test]
     fn phrase_ignores_other_text() {
         assert_eq!(phrase("включи кино"), None);
+        assert_eq!(phrase("я просил на spotify"), None);
+        assert!(phrase("я просил включи кино в спотифай").is_some());
         assert_eq!(phrase("включи в спотифай"), None);
         assert_eq!(phrase("какая погода в москве"), None);
         assert_eq!(phrase("спотифай"), None);

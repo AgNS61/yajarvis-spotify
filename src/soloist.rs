@@ -29,6 +29,8 @@ pub struct SpotState {
     pub shuffle: bool,
     /// `off`, `context` или `track`.
     pub repeat: String,
+    /// Догружает трек или ждёт конца звука. `status` при этом `playing`.
+    pub buffering: bool,
 }
 
 /// Разбор `soloist ctl now --json`. Мусор и состояние без трека — `None`.
@@ -76,6 +78,8 @@ pub(crate) fn parse_state(v: &Value) -> Option<SpotState> {
         .to_string();
     let status = match v.get("status").and_then(Value::as_str) {
         Some(s @ ("playing" | "paused")) => s.to_string(),
+        // Догружает трек. Для ядра это всё ещё «играет»: иначе оно снимет Spotify с активных.
+        Some("buffering") => "playing".into(),
         _ => String::new(),
     };
     Some(SpotState {
@@ -90,7 +94,19 @@ pub(crate) fn parse_state(v: &Value) -> Option<SpotState> {
         context: v.pointer("/context/uri").and_then(Value::as_str).unwrap_or("").to_string(),
         shuffle: v.pointer("/options/shuffle").and_then(Value::as_bool).unwrap_or(false),
         repeat: v.pointer("/options/repeat").and_then(Value::as_str).unwrap_or("off").to_string(),
+        buffering: v.get("status").and_then(Value::as_str) == Some("buffering"),
     })
+}
+
+impl SpotState {
+    /// Повторяемый трек дошёл до конца. Если это надолго, он застрял: Soloist или ждёт на последних
+    /// секундах (`buffering`), или считает время дальше, а сначала не начинает.
+    /// Застрявшее давно не трогаем: музыка не должна заиграть сама спустя минуты.
+    pub fn repeat_at_end(&self) -> bool {
+        let (pos, dur) = (self.pos_ms, self.dur_ms);
+        let at_end = (self.buffering && pos + 3500 >= dur) || pos >= dur;
+        self.status == "playing" && self.repeat == "track" && dur > 0 && at_end && pos < dur + 30_000
+    }
 }
 
 fn now_epoch_ms() -> u64 {
@@ -404,6 +420,23 @@ mod tests {
         assert_eq!(device_name_from("{\"device_name\":\"Мини 2\"}").as_deref(), Some("Мини 2"));
         assert_eq!(device_name_from("a: 1\ndevice_name = Кухня\n").as_deref(), Some("Кухня"));
         assert_eq!(device_name_from("x=1"), None);
+    }
+    #[test]
+    fn buffering_is_still_playing() {
+        let json = include_str!("../tests/fixtures/now_playing.json").replacen("\"status\":\"paused\"", "\"status\":\"buffering\"", 1);
+        assert_eq!(parse_now(&json).unwrap().status, "playing");
+    }
+    #[test]
+    fn repeated_track_at_its_end() {
+        let at = |pos_ms, repeat: &str| SpotState { status: "playing".into(), repeat: repeat.into(), dur_ms: 290_844, pos_ms, ..Default::default() };
+        assert!(!at(289_000, "track").repeat_at_end());
+        assert!(SpotState { buffering: true, ..at(289_000, "track") }.repeat_at_end());
+        assert!(!SpotState { buffering: true, ..at(150_000, "track") }.repeat_at_end(), "догружает середину");
+        assert!(at(293_000, "track").repeat_at_end());
+        assert!(!at(404_054, "track").repeat_at_end(), "остановилось давно");
+        assert!(!at(293_000, "off").repeat_at_end());
+        assert!(!SpotState { status: "paused".into(), ..at(293_000, "track") }.repeat_at_end());
+        assert!(!SpotState { dur_ms: 0, ..at(3_000, "track") }.repeat_at_end());
     }
     #[test]
     fn parse_now_rejects_garbage() {

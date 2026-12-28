@@ -240,6 +240,14 @@ mod harness {
             std::fs::write(self.solo.join("playing.json"), &playing).unwrap();
             std::fs::write(self.solo.join("paused.json"), paused).unwrap();
         }
+        /// Состояние Soloist с такими `options` и позицией.
+        pub fn now(&self, options: &str, status: &str, pos_ms: u64) {
+            let now = include_str!("fixtures/now_playing.json")
+                .replacen("\"status\":\"paused\"", &format!("\"status\":\"{status}\""), 1)
+                .replacen("\"options\":{\"shuffle\":true}", &format!("\"options\":{options}"), 1)
+                .replacen("\"position_ms\":62762", &format!("\"position_ms\":{pos_ms}"), 1);
+            std::fs::write(self.solo.join("now.json"), now).unwrap();
+        }
         pub fn log(&self) -> Vec<String> {
             std::fs::read_to_string(self.solo.join("log")).unwrap_or_default().lines().map(String::from).collect()
         }
@@ -320,6 +328,64 @@ async fn assistant_can_shuffle_what_is_playing() {
     assert_eq!(p.call("tool", ask(true)).await, "Перемешал.");
     assert_eq!(p.call("tool", ask(false)).await, "Включил по порядку.");
     assert_eq!(p.wait_log(3).await, ["pause", "shuffle on", "shuffle off"]);
+    p.finish().await;
+}
+
+/// Повтор остаётся от прошлой музыки: в новом плейлисте он крутил бы первую песню.
+#[tokio::test(flavor = "current_thread")]
+async fn new_music_does_not_inherit_the_repeat() {
+    let mut p = harness::start("newlist", None).await;
+    p.now(r#"{"shuffle":false,"repeat":"track"}"#, "playing", 62_762);
+    p.music("play_playlist", json!({"id": "spotify:playlist:p2", "query": "Дорога"})).await;
+    assert_eq!(p.wait_log(3).await, ["repeat off", "shuffle off", "play spotify:playlist:p2"]);
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shuffle_ends_the_repeat_of_one_track() {
+    let mut p = harness::start("mixrepeat", None).await;
+    p.now(r#"{"shuffle":false,"repeat":"track"}"#, "playing", 62_762);
+    assert_eq!(p.call("tool", json!({"name": "spotify_shuffle", "arguments": {"on": true}})).await, "Перемешал.");
+    assert_eq!(p.wait_log(2).await, ["shuffle on", "repeat off"]);
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeat_stuck_at_the_end_starts_again() {
+    let mut p = harness::start("stuck", None).await;
+    let repeat = r#"{"shuffle":false,"repeat":"track"}"#;
+    p.now(repeat, "playing", 178_000);
+    p.music("state", json!(null)).await;
+    ms(900).await;
+    assert!(p.log().is_empty(), "трек ещё играет");
+    // Трек длится 178,6 с: Soloist молчит, но считает время дальше.
+    p.now(repeat, "playing", 181_000);
+    for _ in 0..8 {
+        assert_eq!(p.music("state", json!(null)).await["state"]["active"], true);
+        ms(500).await;
+    }
+    assert_eq!(p.log(), ["ctl seek 0"], "перемотка одна, пока Soloist её выполняет");
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeat_waiting_on_the_last_seconds_starts_again() {
+    let mut p = harness::start("stuckbuf", None).await;
+    p.now(r#"{"shuffle":false,"repeat":"track"}"#, "buffering", 176_600);
+    for _ in 0..8 {
+        p.music("state", json!(null)).await;
+        ms(500).await;
+    }
+    assert_eq!(p.log(), ["ctl seek 0"]);
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn buffering_keeps_spotify_active() {
+    let mut p = harness::start("buffering", None).await;
+    p.now(r#"{"shuffle":false}"#, "buffering", 165_000);
+    let st = p.music("state", json!(null)).await["state"].clone();
+    assert_eq!((&st["active"], &st["playing"]), (&json!(true), &json!(true)), "{st}");
     p.finish().await;
 }
 

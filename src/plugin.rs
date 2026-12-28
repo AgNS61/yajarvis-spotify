@@ -66,6 +66,10 @@ const DUCK_MAX: f64 = 0.18;
 const DUCK_SHARE: f64 = 0.3;
 /// Перемешать попросили вместе с музыкой, если между просьбами прошло не больше.
 const ASKED_TOGETHER: Duration = Duration::from_secs(5);
+/// Застрявший повтор перезапускаем не чаще: Soloist нужно время на перемотку.
+const RESTART_EVERY: Duration = Duration::from_secs(5);
+/// Дольше этого повторяемый трек не стоит в конце сам: он застрял.
+const STUCK_AFTER: Duration = Duration::from_millis(1500);
 const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
 const NO_LIKES: &str = "В любимом Spotify пока пусто: поставьте лайк хотя бы одному треку.";
 const SHUFFLE_TOOL: &str = "spotify_shuffle";
@@ -160,6 +164,10 @@ struct Flags {
     holds: u64,
     /// Последняя просьба перемешать.
     shuffle_asked: Option<(Instant, bool)>,
+    /// С какого времени повторяемый трек стоит в конце.
+    at_end: Option<Instant>,
+    /// Когда перезапускали застрявший повтор.
+    restarted: Option<Instant>,
 }
 
 /// Громкость, которую шлёт ядро. Сама она на Soloist не действует, но по ней видно, что Джарвис
@@ -352,6 +360,10 @@ impl Shared {
                 plan = plan.with_shuffle(on);
             }
         }
+        // Повтор был для прошлого трека: в новом плейлисте он крутил бы первую песню.
+        if self.cache.seen.lock().unwrap().sp.as_ref().is_some_and(|sp| sp.repeat == "track") {
+            plan.ops.insert(0, Op::Repeat(false));
+        }
         match run_start(self.ctx.soloist.clone(), plan.ops.clone(), plan.shuffle).await {
             Ok(()) => Ok(plan),
             // Soloist принял запуск, но завис: ждём его дольше, а ядро продолжает следить за Spotify.
@@ -466,6 +478,9 @@ impl Shared {
             Reach::Up(sp) => Seen { sp: sp.filter(|s| !s.status.is_empty()), err: None, at: Some(now), good: None },
             other => Seen { sp: None, err: c.unreachable_reply(&other), at: Some(now), good: None },
         };
+        if let Some(sp) = &seen.sp {
+            self.mind_repeat(sp.repeat_at_end());
+        }
         let mut cached = self.cache.seen.lock().unwrap();
         if seen.sp.is_some() {
             seen.good = Some(now);
@@ -482,6 +497,21 @@ impl Shared {
         *cached = seen;
         drop(cached);
         self.cache.busy.store(false, Ordering::Release);
+    }
+
+    /// Сторож Soloist видит застрявший повтор, но его перезапуск не срабатывает: перематываем сами.
+    fn mind_repeat(&self, at_end: bool) {
+        let mut f = self.flags.lock().unwrap();
+        if !at_end {
+            f.at_end = None;
+            return;
+        }
+        let stuck = f.at_end.get_or_insert_with(Instant::now).elapsed() >= STUCK_AFTER;
+        if stuck && f.restarted.is_none_or(|at| at.elapsed() >= RESTART_EVERY) {
+            f.restarted = Some(Instant::now());
+            eprintln!("spotify-плагин: повтор застрял в конце трека, включаю сначала");
+            let _ = self.queue.send((self.ctx.soloist.clone(), Op::Seek(0)));
+        }
     }
 
     /// Состояние без ожидания: из кэша; несвежий кэш обновляется в фоне.
@@ -914,6 +944,13 @@ impl Shared {
             return None;
         }
         let _ = self.queue.send((self.ctx.soloist.clone(), Op::Shuffle(on)));
+        // На повторе одного трека до перемешанного списка дело не дойдёт.
+        if on && sp.repeat == "track" {
+            let _ = self.queue.send((self.ctx.soloist.clone(), Op::Repeat(false)));
+        }
+        let mut shelf = self.shelf.lock().unwrap();
+        shelf.next.clear();
+        shelf.next_for = None;
         Some(shuffled(on))
     }
 

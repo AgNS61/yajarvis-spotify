@@ -16,10 +16,47 @@ const MAX_PACKAGE: u64 = 60 << 20;
 const NEED_DISK_KB: u64 = 40_000;
 const NEED_MEMORY_KB: u64 = 85_000;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
-/// Обновление хранит сжатый пакет рядом с установленным Soloist и заменяет файлы на месте.
-const NEED_UPDATE_KB: u64 = 30_000;
-/// Одно скачивание команда Soloist ждёт до пяти минут; оборвать её на распаковке нельзя.
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Обновление держит сжатый пакет в памяти и заменяет файлы по одному: на диске нужен только запас.
+const NEED_UPDATE_KB: u64 = 6_000;
+/// Пакет (около 19 МБ) и распаковка, когда Soloist уже остановлен.
+const NEED_UPDATE_MEMORY_KB: u64 = 32_000;
+/// Заменяет файлы Soloist ($1) файлами пакета ($2) и записывает версию ($3). Настройки не трогает.
+/// Повторяет `cmd_update` из `soloist-cli`: та кладёт пакет на диск, а места на колонке мало.
+/// Плеер пишется порциями: раздел держит место под несжатые данные, пока не сбросит их на диск,
+/// и при записи одним куском свободное место на несколько секунд падает до нуля.
+const REPLACE: &str = r#"
+fail() { echo "ERROR: $1" >&2; exit 1; }
+bad() { fail "новые файлы не записались: освободите место на колонке и нажмите «Обновить Soloist» ещё раз"; }
+put() { [ -f "$dir/scripts/$1" ] || return 0; cp "$dir/scripts/$1" "$dir/$2.new" && chmod 755 "$dir/$2.new" && mv -f "$dir/$2.new" "$dir/$2" || bad; }
+dir=${1%/}
+player=$dir/bin/soloist
+gunzip -c "$2" | tar -tf - | grep -qx ./bin/soloist || fail "в пакете нет плеера"
+rm -f "$player" || bad
+sync
+gunzip -c "$2" | tar -xof - -C "$dir" --exclude ./bin/soloist --exclude ./start.sh --exclude ./spotify_api.conf --exclude ./spotify-network.conf \
+  --exclude ./data --exclude './data/*' --exclude ./version --exclude ./install.sh --exclude ./tests --exclude './tests/*' \
+  --exclude ./src --exclude './src/*' --exclude ./docs --exclude './docs/*' --exclude ./README.md --exclude ./Makefile \
+  --exclude ./.gitignore --exclude ./yam.yaml --exclude ./config.env.example || bad
+sync
+: > "$player" || bad
+gunzip -c "$2" | tar -xOf - ./bin/soloist | while :; do
+  was=$(wc -c < "$player")
+  dd bs=4k count=1000 >> "$player" 2>/dev/null || exit 1
+  sync
+  [ "$(wc -c < "$player")" != "$was" ] || break
+done || bad
+[ -s "$player" ] || bad
+rm -f "$2"
+put stop.sh stop.sh
+put status.sh status.sh
+put soloist-cli bin/soloist-cli
+chmod 755 "$dir" "$dir"/bin/* "$dir"/scripts/* || bad
+echo "$3" > "$dir/version.new" && mv -f "$dir/version.new" "$dir/version" || bad
+for s in guard start; do
+  [ ! -f "$dir/scripts/migrate-standalone-$s.sh" ] || sh "$dir/scripts/migrate-standalone-$s.sh" "$dir" || true
+done
+sync
+"#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -134,7 +171,7 @@ impl Setup {
         self.spawn(Job::Remove(script));
     }
 
-    /// Обновляет Soloist его же командой `soloist update`: ключ, имя колонки и настройки она сохраняет.
+    /// Обновляет Soloist до последнего выпуска; ключ, имя колонки и настройки остаются.
     pub fn update(&self, dir: PathBuf) {
         self.spawn(Job::Update(dir));
     }
@@ -275,26 +312,60 @@ impl Setup {
         std::fs::copy(script, &copy).map_err(|_| plain("не нашёл скрипт удаления"))?;
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(&copy);
-        self.execute(cmd, "", INSTALL_TIMEOUT).await?;
+        self.execute(cmd, "").await?;
         if script.exists() { Err(plain("файлы Soloist остались на колонке")) } else { Ok(()) }
     }
 
     async fn upgrade(&self, dir: &Path) -> Result<Stage, (String, String)> {
         let plain = |why: &str| (why.to_string(), String::new());
-        self.say("Проверяю новую версию Soloist и ставлю её. Это займёт несколько минут");
+        self.say("Проверяю, есть ли новая версия Soloist");
+        let _ = std::fs::remove_dir_all(&self.env.work);
         std::fs::create_dir_all(&self.env.work).map_err(|_| plain("не удалось создать временную папку"))?;
-        if free_kb(dir).is_some_and(|kb| kb < NEED_UPDATE_KB) {
-            return Err(plain("на колонке мало места: для обновления нужно 30 МБ. Удалите ненужные плагины и попробуйте снова"));
+        let me = self.clone();
+        let latest = tokio::task::spawn_blocking(move || me.latest()).await.ok().flatten().ok_or_else(|| plain("GitHub не отвечает. Проверьте интернет на колонке и попробуйте снова"))?;
+        if version(dir).as_ref() == Some(&latest) {
+            return Ok(Stage::Newest);
         }
-        let before = version(dir);
+        if free_kb(dir).is_some_and(|kb| kb < NEED_UPDATE_KB) {
+            return Err(plain("на колонке мало места: для обновления нужно 6 МБ. Удалите ненужные плагины и попробуйте снова"));
+        }
         let player = player_print(dir);
+        // Сначала остановить: работающий Soloist занимает память, в которую качается пакет.
+        self.say("Останавливаю Soloist");
+        let put = match self.script(&dir.join("stop.sh")).await {
+            Ok(()) => self.replace(dir, &latest).await,
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(self.env.work.join(PACKAGE));
+        self.say(if put.is_ok() { "Запускаю новый Soloist" } else { "Возвращаю прежний Soloist" });
+        let up = self.script(&dir.join("start.sh")).await;
+        put.and(up)?;
+        Ok(Stage::Updated { to: latest, same_player: player.is_some() && player == player_print(dir) })
+    }
+
+    async fn replace(&self, dir: &Path, to: &str) -> Result<(), (String, String)> {
+        if self.env.check_memory && memory_kb().is_some_and(|kb| kb < NEED_UPDATE_MEMORY_KB) {
+            return Err(("на колонке мало свободной памяти. Перезагрузите её и попробуйте снова".into(), String::new()));
+        }
+        let (me, work) = (self.clone(), self.env.work.clone());
+        tokio::task::spawn_blocking(move || me.download(&work)).await.map_err(|_| "внутренняя ошибка".to_string()).and_then(|r| r).map_err(|why| (why, String::new()))?;
+        self.say("Заменяю файлы Soloist");
         let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg(dir.join(UPDATER)).arg("update");
-        self.execute(cmd, "", UPDATE_TIMEOUT).await?;
-        Ok(match version(dir) {
-            Some(now) if before.as_ref() != Some(&now) => Stage::Updated { to: now, same_player: player.is_some() && player == player_print(dir) },
-            _ => Stage::Newest,
-        })
+        cmd.args(["-c", REPLACE, "sh"]).arg(dir).arg(self.env.work.join(PACKAGE)).arg(to);
+        self.execute(cmd, "").await
+    }
+
+    /// Версия последнего выпуска: на её страницу GitHub переадресует с `/releases/latest`.
+    fn latest(&self) -> Option<String> {
+        let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(30)).build();
+        let page = agent.get(self.env.release.trim_end_matches("/download")).call().ok()?;
+        clean_version(page.header("Location")?.rsplit('/').next()?)
+    }
+
+    async fn script(&self, path: &Path) -> Result<(), (String, String)> {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg(path);
+        self.execute(cmd, "").await
     }
 
     async fn rekey(&self, script: &Path, order: &Order) -> Result<(), (String, String)> {
@@ -306,7 +377,7 @@ impl Setup {
         replace_script(script, &new).map_err(|_| plain("не удалось записать настройки Soloist"))?;
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(script);
-        self.execute(cmd, "", INSTALL_TIMEOUT).await
+        self.execute(cmd, "").await
     }
 
     async fn install(&self, script: &Path, order: &Order) -> Result<(), (String, String)> {
@@ -317,10 +388,10 @@ impl Setup {
         };
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(script).args(["--linear", "--", &order.key, &order.name]).current_dir(script.parent().unwrap_or(Path::new("/")));
-        self.execute(cmd, &answers, INSTALL_TIMEOUT).await
+        self.execute(cmd, &answers).await
     }
 
-    async fn execute(&self, mut cmd: tokio::process::Command, answers: &str, limit: Duration) -> Result<(), (String, String)> {
+    async fn execute(&self, mut cmd: tokio::process::Command, answers: &str) -> Result<(), (String, String)> {
         let log = self.env.work.join("install.log");
         let out = std::fs::File::create(&log).map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
         let err = out.try_clone().map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
@@ -338,14 +409,14 @@ impl Setup {
             use tokio::io::AsyncWriteExt;
             let _ = stdin.write_all(answers.as_bytes()).await;
         }
-        let status = tokio::time::timeout(limit, child.wait()).await;
+        let status = tokio::time::timeout(INSTALL_TIMEOUT, child.wait()).await;
         let text = tail(&std::fs::read_to_string(&log).unwrap_or_default());
         match status {
             Ok(Ok(s)) if s.success() => Ok(()),
             Ok(_) => Err((reason(&text), text)),
             Err(_) => {
                 let _ = child.kill().await;
-                Err((format!("колонка не закончила за {} минут", limit.as_secs() / 60), text))
+                Err(("колонка не закончила за пять минут".into(), text))
             }
         }
     }
@@ -366,13 +437,13 @@ fn player_print(dir: &Path) -> Option<u64> {
     }
 }
 
-/// Команда управления Soloist внутри его папки.
-pub const UPDATER: &str = "bin/soloist-cli";
-
 /// Версия пакета Soloist из его файла `version`, например `v1.6.2`.
 pub fn version(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("version")).ok()?;
-    let v = text.lines().next()?.trim();
+    clean_version(std::fs::read_to_string(dir.join("version")).ok()?.lines().next()?)
+}
+
+fn clean_version(v: &str) -> Option<String> {
+    let v = v.trim();
     (!v.is_empty() && v.len() <= 20 && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))).then(|| v.to_string())
 }
 
@@ -440,7 +511,7 @@ fn tail(text: &str) -> String {
 
 /// Причина словами установщика, если он её назвал.
 fn reason(log: &str) -> String {
-    log.lines().rev().find_map(|l| l.trim().strip_prefix("ERROR:").or_else(|| l.trim().strip_prefix("Ошибка:"))).map_or("установщик остановился с ошибкой".into(), |l| l.trim().trim_end_matches('.').to_string())
+    log.lines().rev().find_map(|l| l.trim().strip_prefix("ERROR:")).map_or("установщик остановился с ошибкой".into(), |l| l.trim().trim_end_matches('.').to_string())
 }
 
 fn free_kb(path: &Path) -> Option<u64> {

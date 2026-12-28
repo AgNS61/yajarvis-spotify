@@ -4,7 +4,7 @@
 
 | Что | Проверено с плагином | Последняя на дату сверки |
 |---|---|---|
-| Пакет [soloist-station-lite](https://github.com/Horohi/soloist-station-lite/releases) | v1.6.2 | v1.6.3 (проверен только по файлам) |
+| Пакет [soloist-station-lite](https://github.com/Horohi/soloist-station-lite/releases) | v1.6.3 | v1.6.3 |
 | Плеер Soloist внутри пакета | 1.3.10 | [2.1.0](https://developer.spotify.com/documentation/soloist/reference/changelog) |
 | [YaJarvis](https://github.com/newfpv/YaJarvis/releases) | 0.11.2 | 0.11.8 (совместимость проверена только по коду) |
 
@@ -22,7 +22,7 @@
 - [ ] `install.sh`: `--linear -- <ключ> <имя>`, вопросы в том же порядке (Client ID, Client Secret, прокси), ошибки начинаются с `ERROR:`.
 - [ ] `start.sh`: строка `API_KEY="…"` с начала строки, журнал в `/tmp/soloist.log`.
 - [ ] Если плеер в пакете прежний, мастер после обновления говорит об этом.
-- [ ] `bin/soloist-cli update` сохраняет `start.sh` и `spotify_api.conf`, пишет `version`, ошибки начинаются с `Ошибка`.
+- [ ] `cmd_update` в `scripts/soloist-cli` не получил новых шагов: плагин обновляет Soloist сам (`REPLACE` в `src/setup.rs`), потому что `soloist update` кладёт пакет на диск. Пути в архиве начинаются с `./`, `stop.sh` и `start.sh` работают без вопросов.
 - [ ] `uninstall.sh` на месте и ни о чём не спрашивает.
 - [ ] `scripts/control.sh`: `play [uri]`, `pause`, `next`, `prev`, `shuffle`, `repeat`; код 124 значит «ответил поздно».
 - [ ] `ctl now --json` и `ctl queue <n> --json` разбираются, `not logged in` даёт код 3. Плеер 2.x вживую ещё не проверялся.

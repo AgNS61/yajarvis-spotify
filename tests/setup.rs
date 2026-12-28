@@ -20,7 +20,8 @@ fn package(dir: &std::path::Path, script: &str) -> Vec<u8> {
     std::fs::read(out).unwrap()
 }
 
-async fn release(body: Vec<u8>, sum: String) -> String {
+/// Поддельный GitHub: `/latest` ведёт на страницу версии `tag`, остальное — сумма и пакет.
+async fn release(body: Vec<u8>, sum: String, tag: &'static str) -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -29,12 +30,17 @@ async fn release(body: Vec<u8>, sum: String) -> String {
             let mut buf = [0u8; 2048];
             let n = s.read(&mut buf).await.unwrap_or(0);
             let sums = format!("{sum}  soloist-station-lite.tar.gz\n").into_bytes();
-            let data = if String::from_utf8_lossy(&buf[..n]).contains("SHA256SUMS") { &sums } else { &body };
+            let ask = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if ask.starts_with("GET /latest ") {
+                let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/tag/{tag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                continue;
+            }
+            let data = if ask.contains("SHA256SUMS") { &sums } else { &body };
             let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).as_bytes()).await;
             let _ = s.write_all(data).await;
         }
     });
-    format!("http://127.0.0.1:{port}")
+    format!("http://127.0.0.1:{port}/latest/download")
 }
 
 async fn setup(tag: &str, script: &str, sum: Option<String>) -> (Setup, PathBuf) {
@@ -43,7 +49,7 @@ async fn setup(tag: &str, script: &str, sum: Option<String>) -> (Setup, PathBuf)
     std::fs::create_dir_all(&dir).unwrap();
     let body = package(&dir, &script.replace("@DIR@", &dir.display().to_string()));
     let sum = sum.unwrap_or_else(|| Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect());
-    let env = Env { release: release(body, sum).await, work: dir.join("work"), disk: dir.clone(), check_memory: false, settle: Duration::from_millis(300), log: dir.join("soloist.log") };
+    let env = Env { release: release(body, sum, "v0").await, work: dir.join("work"), disk: dir.clone(), check_memory: false, settle: Duration::from_millis(300), log: dir.join("soloist.log") };
     (Setup::new(env), dir)
 }
 
@@ -177,17 +183,48 @@ async fn removal_needs_confirmation_and_clears_what_was_ticked() {
     assert!(solo.join("start.sh").exists());
 }
 
-/// Стоящий Soloist: `start.sh`, `version` и `soloist-cli`, который ведёт себя как `script`.
-async fn installed(tag: &str, script: &str) -> (Arc<Login>, Setup, PathBuf) {
-    let (s, dir) = setup(tag, "", None).await;
-    let solo = dir.join("solo");
-    std::fs::create_dir_all(solo.join("bin")).unwrap();
-    std::fs::write(solo.join("start.sh"), format!("API_KEY=\"{KEY}\"\n")).unwrap();
-    std::fs::write(solo.join("version"), "v1.6.2\n").unwrap();
-    std::fs::write(solo.join("bin/soloist-cli"), script.replace("@DIR@", &dir.display().to_string())).unwrap();
-    let settings = serde_json::from_value(serde_json::json!({"soloist_dir": solo.display().to_string()})).unwrap();
+/// Что лежит в новом пакете и чем он отвечает; `None` в `sum` — верная контрольная сумма.
+struct New {
+    tag: &'static str,
+    player: &'static str,
+    sum: Option<String>,
+}
+
+const JANUARY: New = New { tag: "v1.7.0", player: "january", sum: None };
+
+/// Стоящий Soloist 1.6.2 с плеером october; что с ним делали, пишется в `log`.
+async fn installed(name: &str, new: New) -> (Arc<Login>, Setup, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("spotify-update-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |path: String, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let log = dir.join("log").display().to_string();
+    for (file, text) in [("bin/soloist", new.player), ("scripts/stop.sh", "echo new-stop"), ("scripts/status.sh", ""), ("scripts/soloist-cli", "new-cli"), ("scripts/migrate-standalone-start.sh", &format!("echo \"migrate $1\" >> {log}")), ("start.sh", "чужой"), ("spotify_api.conf", "чужой"), ("data/x", "чужой"), ("version", new.tag), ("tests/t.py", ""), ("install.sh", "")] {
+        put(format!("pkg/{file}"), text);
+    }
+    let pkg = dir.join("p.tar.gz");
+    assert!(std::process::Command::new("tar").env("COPYFILE_DISABLE", "1").arg("czf").arg(&pkg).arg("-C").arg(dir.join("pkg")).arg(".").status().unwrap().success());
+    let body = std::fs::read(pkg).unwrap();
+    let sum = new.sum.unwrap_or_else(|| Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect());
+    put("solo/start.sh".into(), &format!("API_KEY=\"{KEY}\"\necho \"start $(cat {0}/solo/bin/soloist) $(ls {0}/work)\" >> {log}\nsleep 20 &\n", dir.display()));
+    put("solo/stop.sh".into(), &format!("echo \"stop $(ls {}/work)\" >> {log}\n", dir.display()));
+    put("solo/version".into(), "v1.6.2\n");
+    put("solo/bin/soloist".into(), "october");
+    put("solo/bin/soloist-cli".into(), "old-cli");
+    put("solo/spotify_api.conf".into(), "мои ключи");
+    let env = Env { release: release(body, sum, new.tag).await, work: dir.join("work"), disk: dir.clone(), check_memory: false, settle: Duration::from_millis(300), log: dir.join("soloist.log") };
+    let s = Setup::new(env);
+    let settings = serde_json::from_value(serde_json::json!({"soloist_dir": dir.join("solo").display().to_string()})).unwrap();
     let l = Arc::new(Login::new(dir.clone(), settings, Default::default(), Box::new(|_| {})).with_setup(s.clone()));
+    l.set_player(login::Player::Ready);
     (l, s, dir)
+}
+
+fn log_of(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("log")).unwrap_or_default()
 }
 
 async fn ask(l: &Arc<Login>, method: &str, path: &str, csrf: &str) -> String {
@@ -202,10 +239,10 @@ async fn ask(l: &Arc<Login>, method: &str, path: &str, csrf: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Пакет качается в память уже после остановки Soloist: на диске колонки для него нет места.
 #[tokio::test(flavor = "current_thread")]
-async fn update_uses_the_command_of_soloist_and_keeps_its_settings() {
-    let (l, s, dir) = installed("update", "#!/bin/sh\necho \"$@\" > @DIR@/args\necho v1.7.0 > @DIR@/solo/version\nsleep 20 &\n").await;
-    l.set_player(login::Player::Ready);
+async fn update_replaces_the_player_and_keeps_its_settings() {
+    let (l, s, dir) = installed("ok", JANUARY).await;
     let page = ask(&l, "GET", "/?step=soloist", "").await;
     assert!(page.contains("v1.6.2") && page.contains("action=\"/update\""), "{page}");
     assert!(ask(&l, "POST", "/update", "чужой").await.starts_with("HTTP/1.1 403"));
@@ -214,8 +251,13 @@ async fn update_uses_the_command_of_soloist_and_keeps_its_settings() {
     let r = ask(&l, "POST", "/update", l.csrf()).await;
     assert!(r.starts_with("HTTP/1.1 303") && r.contains("Location: /?step=soloist\r\n"), "{r}");
     assert_eq!(finish(&s).await, Stage::Updated { to: "v1.7.0".into(), same_player: false });
-    assert_eq!(std::fs::read_to_string(dir.join("args")).unwrap(), "update\n");
-    assert!(std::fs::read_to_string(dir.join("solo/start.sh")).unwrap().contains(KEY), "ключ не тронут");
+    let solo = dir.join("solo");
+    let read = |f: &str| std::fs::read_to_string(solo.join(f)).unwrap();
+    // Остановлен до скачивания, запущен новым, пакет из памяти к этому времени убран.
+    assert_eq!(log_of(&dir), format!("stop install.log\nmigrate {}\nstart january install.log\n", solo.display()));
+    assert_eq!((read("version").trim(), read("stop.sh").as_str(), read("bin/soloist-cli").as_str()), ("v1.7.0", "echo new-stop", "new-cli"));
+    assert!(read("start.sh").contains(KEY) && read("spotify_api.conf") == "мои ключи", "настройки не тронуты");
+    assert!(!solo.join("data/x").exists() && !solo.join("tests").exists() && !solo.join("install.sh").exists() && !dir.join("work").exists());
     // Пока новый Soloist запускается, страница ждёт, а не предлагает поставить его заново.
     l.set_player(login::Player::Missing);
     let page = ask(&l, "GET", "/?step=soloist", "").await;
@@ -225,41 +267,63 @@ async fn update_uses_the_command_of_soloist_and_keeps_its_settings() {
 #[tokio::test(flavor = "current_thread")]
 async fn update_says_when_the_new_package_carries_the_same_player() {
     let same = "но сам плеер в нём прежний";
-    let (l, s, dir) = installed("sameplayer", "echo v1.6.3 > @DIR@/solo/version\n").await;
-    std::fs::write(dir.join("solo/bin/soloist"), "october").unwrap();
-    l.set_player(login::Player::Ready);
-    ask(&l, "POST", "/update", l.csrf()).await;
-    finish(&s).await;
-    let page = ask(&l, "GET", "/?step=soloist", "").await;
-    assert!(page.contains("обновлён до v1.6.3") && page.contains(same), "{page}");
-
-    let (l, s, dir) = installed("newplayer", "echo v1.7.0 > @DIR@/solo/version\necho january > @DIR@/solo/bin/soloist\n").await;
-    std::fs::write(dir.join("solo/bin/soloist"), "october").unwrap();
-    l.set_player(login::Player::Ready);
-    ask(&l, "POST", "/update", l.csrf()).await;
-    finish(&s).await;
-    let page = ask(&l, "GET", "/?step=soloist", "").await;
-    assert!(page.contains("обновлён до v1.7.0") && !page.contains(same), "{page}");
+    for (name, tag, player) in [("sameplayer", "v1.6.3", "october"), ("newplayer", "v1.7.0", "january")] {
+        let (l, s, _) = installed(name, New { tag, player, sum: None }).await;
+        ask(&l, "POST", "/update", l.csrf()).await;
+        finish(&s).await;
+        let page = ask(&l, "GET", "/?step=soloist", "").await;
+        assert!(page.contains(&format!("обновлён до {tag}")) && page.contains(same) == (player == "october"), "{page}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn update_says_when_there_is_nothing_newer_and_when_it_failed() {
-    let (l, s, _) = installed("newest", "echo 'У вас уже установлена самая последняя версия!'\n").await;
-    l.set_player(login::Player::Ready);
+async fn update_leaves_the_music_alone_when_there_is_nothing_newer() {
+    let (l, s, dir) = installed("newest", New { tag: "v1.6.2", ..JANUARY }).await;
     ask(&l, "POST", "/update", l.csrf()).await;
     assert_eq!(finish(&s).await, Stage::Newest);
     assert!(ask(&l, "GET", "/?step=soloist", "").await.contains("Новее v1.6.2 пока нет"));
+    assert_eq!(log_of(&dir), "", "Soloist не останавливали");
 
-    let (l, s, _) = installed("nonet", "echo 'Проверка'\necho 'Ошибка: Не удалось получить информацию о последнем релизе с GitHub.'\nexit 1\n").await;
+    // GitHub ответил чем-то непонятным: тоже не трогаем.
+    let (l, s, dir) = installed("badtag", New { tag: "", ..JANUARY }).await;
     ask(&l, "POST", "/update", l.csrf()).await;
     let Stage::Failed(why, _) = finish(&s).await else { panic!() };
-    assert_eq!(why, "Не удалось получить информацию о последнем релизе с GitHub");
+    assert!(why.contains("GitHub"), "{why}");
+    assert_eq!(log_of(&dir), "");
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn soloist_without_its_update_command_is_left_alone() {
-    let (l, s, dir) = installed("old", "").await;
-    std::fs::remove_file(dir.join("solo/bin/soloist-cli")).unwrap();
+async fn broken_download_brings_the_old_player_back() {
+    let (l, s, dir) = installed("badsum", New { sum: Some("0".repeat(64)), ..JANUARY }).await;
+    ask(&l, "POST", "/update", l.csrf()).await;
+    let Stage::Failed(why, _) = finish(&s).await else { panic!() };
+    assert!(why.contains("контрольная сумма"), "{why}");
+    assert_eq!(log_of(&dir), "stop install.log\nstart october install.log\n");
+    assert_eq!(std::fs::read_to_string(dir.join("solo/version")).unwrap(), "v1.6.2\n");
+}
+
+/// Место кончилось посреди замены: версия остаётся старой, и обновление можно повторить без ключа.
+#[tokio::test(flavor = "current_thread")]
+async fn half_replaced_player_can_be_updated_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let (l, s, dir) = installed("half", JANUARY).await;
+    let bin = dir.join("solo/bin");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o500)).unwrap();
+    ask(&l, "POST", "/update", l.csrf()).await;
+    let Stage::Failed(why, _) = finish(&s).await else { panic!("{:?}", s.stage()) };
+    assert!(why.contains("новые файлы не записались"), "{why}");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    l.set_player(login::Player::Missing);
+    let page = ask(&l, "GET", "/?step=soloist", "").await;
+    assert!(page.contains("action=\"/update\""), "{page}");
+    ask(&l, "POST", "/update", l.csrf()).await;
+    assert_eq!(finish(&s).await, Stage::Updated { to: "v1.7.0".into(), same_player: false });
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn soloist_installed_another_way_is_left_alone() {
+    let (l, s, dir) = installed("old", JANUARY).await;
+    std::fs::remove_file(dir.join("solo/stop.sh")).unwrap();
     ask(&l, "POST", "/update", l.csrf()).await;
     assert_eq!(s.stage(), Stage::Idle);
     assert!(ask(&l, "GET", "/?step=soloist", "").await.contains("не умеет обновляться"));
@@ -267,7 +331,7 @@ async fn soloist_without_its_update_command_is_left_alone() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn expired_build_is_named_instead_of_a_missing_player() {
-    let (l, _, dir) = installed("expired", "").await;
+    let (l, _, dir) = installed("expired", JANUARY).await;
     let log = dir.join("soloist.log");
     l.set_player(login::Player::Missing);
     let page = ask(&l, "GET", "/", "").await;

@@ -718,6 +718,9 @@ fn soloist_step(o: &mut String, v: &View, csrf: &str) {
         Player::Missing => {
             o.push_str("<h2>Поставьте плеер</h2><p class=lead>Soloist играет Spotify на самой колонке. Без него музыки не будет.</p>");
             failed(o, &v.stage);
+            if matches!(v.stage, Stage::Failed(..)) && v.soloist && v.version.is_some() {
+                update_form(o, v, csrf, "");
+            }
             o.push_str(&format!(
                 "<ol class=steps><li>Откройте {key_page}<small>Войдите аккаунтом с Premium и создайте ключ.</small></li><li>Вставьте ключ ниже<small>Колонка скачает и поставит всё сама, обычно меньше минуты.</small></li></ol>\
 <form method=post action=\"/soloist\">{csrf}<label>Ключ Soloist <small>обычно начинается с spak_</small><input name=key type=password autocomplete=off maxlength=200 required></label><label>Имя колонки в Spotify<input name=name value=\"Джарвис\" maxlength=40></label><button type=submit>Установить Soloist</button></form>\
@@ -1149,7 +1152,7 @@ impl Login {
 
     /// Кнопка «Обновить Soloist».
     fn update(&self) -> Flash {
-        if !self.soloist_file(setup::UPDATER).is_file() {
+        if !self.soloist_file("stop.sh").is_file() || !self.soloist_file("version").is_file() {
             return Flash::Err("Этот Soloist не умеет обновляться сам: обновите его тем же способом, каким ставили.".into());
         }
         self.setup.update(self.soloist_file(""));

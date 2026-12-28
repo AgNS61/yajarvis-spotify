@@ -30,7 +30,7 @@
 - [ ] Команды WebSocket `pause`, `play`, `skip_next` и `get_state` работают, на команду приходит `command_result`.
 - [ ] Когда музыку возвращают с другого устройства, приходит `device_changed`, а полного состояния нет: плагин просит его сам (`get_state`).
 - [ ] `now --json` и события несут `is_active`: `false` значит, что играет другое устройство. Без этого поля плагин считает музыку своей.
-- [ ] `start.sh` не передаёт `LD_LIBRARY_PATH` системным программам (`nohup`): из-за этого Soloist не запускается на Миди с GLIBC 2.30, в v1.6.3 не исправлено.
+- [ ] В `start.sh` и `install.sh` библиотеки Soloist по-прежнему получает `nohup` (`LD_LIBRARY_PATH=… nohup …/soloist`)? Мастер исправляет эту строку (`mended` в `src/setup.rs`), иначе Soloist не запускается на Миди с GLIBC 2.30. Если автор пакета починит её сам, правку можно убрать.
 - [ ] `ctl now --json` и `ctl queue <n> --json` разбираются, `not logged in` даёт код 3. Плеер 2.x вживую ещё не проверялся.
 - [ ] В релизе есть `soloist-station-lite.tar.gz` (до 60 МБ) и `SHA256SUMS`.
 

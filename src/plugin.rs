@@ -60,6 +60,10 @@ const RELEASE_WAIT: Duration = Duration::from_secs(1);
 const STARTING_FOR: Duration = Duration::from_secs(8);
 /// Сколько ждать запуска, который Soloist принял, но не подтвердил.
 const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
+/// Через сколько повторить запуск, если Soloist принял его и молчит. Меньше `STARTING_FOR`.
+const START_AGAIN_AFTER: Duration = Duration::from_secs(6);
+/// Столько после запуска его ещё сверяют и правят через `control.sh` (`start::MAX_RECHECK`).
+const LAUNCH_SETTLES: Duration = Duration::from_secs(7);
 /// Столько ждём от ядра громкость: по ней видно, говорит ли Джарвис.
 const LEVEL_WAIT: Duration = Duration::from_secs(1);
 /// Дольше не ждём конца речи: музыка важнее, чем ошибка в догадке.
@@ -175,6 +179,8 @@ struct Flags {
     /// снова заиграл в обход Джарвиса (мост Алисы, телефон).
     stopped: Option<Instant>,
     starting: Option<Starting>,
+    /// Когда Soloist последний раз отдали запуск.
+    launched: Option<Instant>,
     /// Последней была пауза (человека или ядра под разговор): смена трека должна включить музыку.
     paused: bool,
     /// Музыка включится, когда Джарвис договорит: номер ожидания. Новая команда его отменяет.
@@ -221,6 +227,14 @@ impl Level {
     fn busy(&self) -> Option<bool> {
         if self.dialog { Some(true) } else { self.talking }
     }
+}
+
+/// Команда в очереди к Soloist.
+struct Order {
+    soloist: Arc<Soloist>,
+    op: Op,
+    /// Можно выполнить сразу, мимо `control.sh`.
+    quick: bool,
 }
 
 /// Пауза в работе: с её отправки до опроса после неё. Всё это время музыка для ядра на паузе.
@@ -311,7 +325,7 @@ struct Shared {
     cache: Arc<Cache>,
     shelf: Arc<Mutex<Shelf>>,
     /// Команды Soloist по очереди, в фоне: ответ ядру не ждёт их.
-    queue: tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)>,
+    queue: tokio::sync::mpsc::UnboundedSender<Order>,
     /// Когда ядро последний раз спрашивало `state`: так оно следит за активным источником.
     polled: Arc<Mutex<Option<Instant>>>,
     /// Что последним сказали ядру в `state`: активен ли Spotify (для журнала).
@@ -426,11 +440,20 @@ impl Shared {
         Ok(plan)
     }
 
+    /// Команда Soloist в очередь: ответ ядру её не ждёт.
+    fn order(&self, op: Op) {
+        // Запуск идёт через `control.sh`: прямая команда обогнала бы его, и музыка заиграла бы после паузы.
+        let quick = self.flags.lock().unwrap().launched.is_none_or(|at| at.elapsed() >= LAUNCH_SETTLES);
+        let _ = self.queue.send(Order { soloist: self.ctx.soloist.clone(), op, quick });
+    }
+
     async fn launch(&self, mut plan: Plan) -> Result<Plan, String> {
+        let began = Instant::now();
         {
             let mut f = self.flags.lock().unwrap();
+            f.launched = Some(began);
             if let Some(s) = f.starting.as_mut() {
-                s.at = Instant::now();
+                s.at = began;
             }
             // «Включи Моргенштерна вперемешку» модель делит на две просьбы, порядок любой.
             if let Some((at, on)) = f.shuffle_asked.take()
@@ -443,8 +466,14 @@ impl Shared {
         if self.cache.seen.lock().unwrap().sp.as_ref().is_some_and(|sp| sp.repeat == "track") {
             plan.ops.insert(0, Op::Repeat(false));
         }
-        match run_start(self.ctx.soloist.clone(), plan.ops.clone(), plan.shuffle).await {
-            Ok(()) => Ok(plan),
+        let ran = run_start(self.ctx.soloist.clone(), plan.ops.clone(), plan.shuffle).await;
+        self.flags.lock().unwrap().launched = Some(Instant::now());
+        match ran {
+            Ok(()) => {
+                let (me, again) = (self.clone(), plan.clone());
+                tokio::spawn(async move { me.start_again(again, began).await });
+                Ok(plan)
+            }
             // Soloist принял запуск, но завис: ждём его дольше, а ядро продолжает следить за Spotify.
             Err(e) if crate::soloist::is_late(&e) => {
                 eprintln!("spotify-плагин: {e}; жду, пока заиграет «{}»", plan.label);
@@ -457,6 +486,27 @@ impl Shared {
                 self.flags.lock().unwrap().starting = None;
                 Err(fail(&e))
             }
+        }
+    }
+
+    /// Soloist принял запуск, но не заиграл: так бывает, когда у колонки пропал интернет. Пробуем ещё раз, один.
+    async fn start_again(&self, plan: Plan, began: Instant) {
+        tokio::time::sleep_until((began + START_AGAIN_AFTER).into()).await;
+        let sp = self.ctx.soloist.now().await.filter(|s| !s.status.is_empty());
+        self.view(sp.as_ref());
+        {
+            let mut f = self.flags.lock().unwrap();
+            // Заиграло, поставили на паузу или попросили другое — запуск уже не наш.
+            let Some(s) = f.starting.as_mut().filter(|s| s.at == began) else { return };
+            if sp.is_some_and(|sp| sp.status == "playing") {
+                return;
+            }
+            s.at = Instant::now();
+            f.launched = Some(s.at);
+        }
+        eprintln!("spotify-плагин: Soloist не заиграл «{}» за {} с, включаю ещё раз", plan.label, START_AGAIN_AFTER.as_secs());
+        if let Err(e) = run_start(self.ctx.soloist.clone(), plan.ops, plan.shuffle).await {
+            eprintln!("spotify-плагин: повторный запуск не удался: {e}");
         }
     }
 
@@ -522,7 +572,7 @@ impl Shared {
         }
         let send = |me: &Shared, ops: Vec<Op>| {
             for op in ops {
-                let _ = me.queue.send((me.ctx.soloist.clone(), op));
+                me.order(op);
             }
         };
         match self.hold() {
@@ -613,16 +663,22 @@ impl Shared {
 
     /// Сторож Soloist видит застрявший повтор, но его перезапуск не срабатывает: перематываем сами.
     fn mind_repeat(&self, at_end: bool) {
-        let mut f = self.flags.lock().unwrap();
-        if !at_end {
-            f.at_end = None;
-            return;
-        }
-        let stuck = f.at_end.get_or_insert_with(Instant::now).elapsed() >= STUCK_AFTER;
-        if stuck && f.restarted.is_none_or(|at| at.elapsed() >= RESTART_EVERY) {
-            f.restarted = Some(Instant::now());
+        let restart = {
+            let mut f = self.flags.lock().unwrap();
+            if !at_end {
+                f.at_end = None;
+                return;
+            }
+            let stuck = f.at_end.get_or_insert_with(Instant::now).elapsed() >= STUCK_AFTER;
+            let restart = stuck && f.restarted.is_none_or(|at| at.elapsed() >= RESTART_EVERY);
+            if restart {
+                f.restarted = Some(Instant::now());
+            }
+            restart
+        };
+        if restart {
             eprintln!("spotify-плагин: повтор застрял в конце трека, включаю сначала");
-            let _ = self.queue.send((self.ctx.soloist.clone(), Op::Seek(0)));
+            self.order(Op::Seek(0));
         }
     }
 
@@ -701,7 +757,7 @@ impl Shared {
             }
             _ => {}
         }
-        let _ = self.queue.send((self.ctx.soloist.clone(), op));
+        self.order(op);
         Ok(())
     }
 
@@ -1027,7 +1083,6 @@ impl Shared {
         if state["active"] != true {
             return None;
         }
-        let soloist = self.ctx.soloist.clone();
         let answer = match c {
             Control::Like(_) if !self.ctx.keys.has_user() => NO_KEYS.to_string(),
             Control::Like(on) => {
@@ -1042,7 +1097,7 @@ impl Shared {
             Control::What => state["status"].as_str().unwrap_or("").to_string(),
             Control::Pause => {
                 self.flags.lock().unwrap().paused = true;
-                let _ = self.queue.send((soloist, Op::Pause));
+                self.order(Op::Pause);
                 "Пауза.".into()
             }
             Control::Resume => {
@@ -1085,10 +1140,10 @@ impl Shared {
         if sp.status != "playing" && !(paused && sp.status == "paused") {
             return None;
         }
-        let _ = self.queue.send((self.ctx.soloist.clone(), Op::Shuffle(on)));
+        self.order(Op::Shuffle(on));
         // На повторе одного трека до перемешанного списка дело не дойдёт.
         if on && sp.repeat == "track" {
-            let _ = self.queue.send((self.ctx.soloist.clone(), Op::Repeat(false)));
+            self.order(Op::Repeat(false));
         }
         let mut shelf = self.shelf.lock().unwrap();
         shelf.next.clear();
@@ -1187,12 +1242,13 @@ enum Done {
 }
 
 /// Исполнитель очереди команд Soloist: по одной, по порядку, затем опрос состояния.
-fn spawn_queue(cache: Arc<Cache>, pausing: Arc<Mutex<Option<Pausing>>>) -> tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Arc<Soloist>, Op)>();
+fn spawn_queue(cache: Arc<Cache>, pausing: Arc<Mutex<Option<Pausing>>>, addr: String) -> tokio::sync::mpsc::UnboundedSender<Order> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Order>();
     tokio::spawn(async move {
-        while let Some((soloist, op)) = rx.recv().await {
+        while let Some(Order { soloist, op, quick }) = rx.recv().await {
             let pause = matches!(op, Op::Pause);
-            match soloist.cmd(op).await {
+            let direct = quick && crate::events::command(&addr, &op).await.is_some();
+            match if direct { Ok(()) } else { soloist.cmd(op).await } {
                 Ok(()) if pause => {
                     if let Some(p) = pausing.lock().unwrap().as_mut() {
                         p.released = true;
@@ -1276,12 +1332,14 @@ impl SpotifyPlugin {
     pub fn new(settings: &Map<String, Value>, core: Option<HostLink>) -> Self {
         let cache = Arc::new(Cache::default());
         let pausing = Arc::new(Mutex::new(None));
+        // Другой адрес бывает только в тестах.
+        let addr = settings.get("soloist_ws").and_then(Value::as_str).unwrap_or(WS_ADDR).to_string();
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
             shelf: Arc::new(Mutex::new(Shelf::default())),
-            queue: spawn_queue(cache, pausing.clone()),
+            queue: spawn_queue(cache, pausing.clone(), addr.clone()),
             pausing,
             level: Arc::new(tokio::sync::watch::channel(Level::default()).0),
             polled: Arc::new(Mutex::new(None)),
@@ -1292,8 +1350,6 @@ impl SpotifyPlugin {
         let st = state.clone();
         let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        // Другой адрес бывает только в тестах.
-        let addr = settings.get("soloist_ws").and_then(Value::as_str).unwrap_or(WS_ADDR).to_string();
         let watch = core.map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core)));
         let p = SpotifyPlugin { state, login, server: Mutex::new(None), watch };
         p.apply(settings, true);

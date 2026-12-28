@@ -54,8 +54,17 @@ mod harness {
         events: tokio::sync::mpsc::UnboundedSender<Option<String>>,
     }
 
-    /// WebSocket Soloist: длинное сообщение приходит двумя частями, между ними ping.
-    async fn soloist_ws(listener: tokio::net::TcpListener, mut events: tokio::sync::mpsc::UnboundedReceiver<Option<String>>) {
+    type Events = tokio::sync::mpsc::UnboundedReceiver<Option<String>>;
+
+    /// WebSocket Soloist. Первое соединение получает события, остальные приходят с командами.
+    async fn soloist_ws(listener: tokio::net::TcpListener, events: Events, solo: PathBuf) {
+        let events = std::sync::Arc::new(tokio::sync::Mutex::new(events));
+        while let Ok((s, _)) = listener.accept().await {
+            tokio::spawn(ws_client(s, events.clone(), solo.clone()));
+        }
+    }
+
+    async fn ws_client(mut s: tokio::net::TcpStream, events: std::sync::Arc<tokio::sync::Mutex<Events>>, solo: PathBuf) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         fn frame(first: u8, data: &[u8]) -> Vec<u8> {
             let mut f = vec![first];
@@ -68,21 +77,84 @@ mod harness {
             f.extend(data);
             f
         }
-        while let Ok((mut s, _)) = listener.accept().await {
-            let mut hello = Vec::new();
-            while !hello.ends_with(b"\r\n\r\n") {
-                hello.push(s.read_u8().await.unwrap());
-            }
-            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
-            while let Some(Some(text)) = events.recv().await {
-                let (a, b) = text.as_bytes().split_at(text.len() / 2);
-                let frames = [frame(0x01, a), frame(0x89, b"hi"), frame(0x80, b)].concat();
-                s.write_all(&frames).await.unwrap();
-                let mut pong = [0; 8];
-                s.read_exact(&mut pong).await.unwrap();
-                assert_eq!(pong, *b"\x8a\x82\0\0\0\0hi");
+        // Длинное сообщение приходит двумя частями, между ними ping.
+        fn message(text: &str) -> Vec<u8> {
+            let (a, b) = text.as_bytes().split_at(text.len() / 2);
+            [frame(0x01, a), frame(0x89, b"hi"), frame(0x80, b)].concat()
+        }
+        let state = |solo: &Path| {
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(solo.join("now.json")).unwrap()).unwrap();
+            v["type"] = json!("playback_state");
+            v.to_string()
+        };
+        let mut hello = Vec::new();
+        while !hello.ends_with(b"\r\n\r\n") {
+            match s.read_u8().await {
+                Ok(b) => hello.push(b),
+                Err(_) => return,
             }
         }
+        let (mut r, mut w) = s.into_split();
+        w.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        w.write_all(&message(&json!({"type": "auth_state", "logged_in": true}).to_string())).await.unwrap();
+        w.write_all(&message(&state(&solo))).await.unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let reader = tokio::spawn(async move {
+            while let Ok(first) = r.read_u8().await {
+                let Ok(second) = r.read_u8().await else { return };
+                assert_eq!(second & 0x80, 0x80, "клиент обязан ставить маску");
+                let mut data = vec![0; 4 + (second & 0x7f) as usize];
+                if r.read_exact(&mut data).await.is_err() {
+                    return;
+                }
+                assert_eq!(data[..4], [0; 4]);
+                match first {
+                    0x8a => assert_eq!(&data[4..], b"hi"),
+                    _ => tx.send(serde_json::from_slice::<Value>(&data[4..]).unwrap()["command"].as_str().unwrap().into()).unwrap(),
+                }
+            }
+        });
+        let mut events = events.try_lock().ok();
+        loop {
+            let event = async {
+                match events.as_mut() {
+                    Some(e) => e.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                e = event => match e {
+                    Some(Some(text)) => w.write_all(&message(&text)).await.unwrap(),
+                    _ => break,
+                },
+                c = commands.recv() => {
+                    let Some(c) = c else { break };
+                    if c == "get_state" {
+                        w.write_all(&message(&state(&solo))).await.unwrap();
+                        continue;
+                    }
+                    let (verb, becomes) = match c.as_str() {
+                        "pause" => ("pause", "paused"),
+                        "play" => ("play", "playing"),
+                        "skip_next" => ("next", ""),
+                        other => panic!("{other}"),
+                    };
+                    for file in ["log", "direct"] {
+                        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(solo.join(file)).unwrap();
+                        std::io::Write::write_all(&mut f, format!("{verb}\n").as_bytes()).unwrap();
+                    }
+                    // Soloist команду выполнил, но с ответом завис.
+                    if solo.join("mute").exists() {
+                        continue;
+                    }
+                    if std::fs::copy(solo.join(format!("{becomes}.json")), solo.join("now.json")).is_ok() {
+                        let _ = w.write_all(&message(&state(&solo))).await;
+                    }
+                    let _ = w.write_all(&message(&json!({"type": "command_result", "command": c}).to_string())).await;
+                }
+            }
+        }
+        reader.abort();
     }
 
     /// Заглушка Soloist: control.sh пишет аргументы в `log`, `soloist ctl … now --json` печатает `now.json`.
@@ -147,7 +219,7 @@ mod harness {
         }
         write_frame(&mut stdin, &json!({"id":0,"method":"init","params":{"api":2,"info":{},"settings":settings}})).await.unwrap();
         let (events, rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(soloist_ws(listener, rx));
+        tokio::spawn(soloist_ws(listener, rx, solo.clone()));
         let reply = read_frame(&mut stdout).await.unwrap();
         let tools = reply["result"]["tools"].clone();
         Plug { root, solo, child, stdin, stdout, tools, talking: false, level: None, ids: 0, told: vec![], replies: Default::default(), events }
@@ -201,6 +273,14 @@ mod harness {
             }
             self.events.send(Some(json!({"type": "playback_changed", "status": status}).to_string())).unwrap();
             self.events.send(Some(event.to_string())).unwrap();
+        }
+        /// Музыку увели на другое устройство или вернули: полного состояния Soloist при этом не шлёт.
+        pub fn device(&self, active: bool) {
+            self.events.send(Some(json!({"type": "device_changed", "is_active": active}).to_string())).unwrap();
+        }
+        /// Команды, которые пришли Soloist напрямую, а не через control.sh.
+        pub fn direct(&self) -> Vec<String> {
+            std::fs::read_to_string(self.solo.join("direct")).unwrap_or_default().lines().map(String::from).collect()
         }
         /// Soloist перезапускают.
         pub fn hang_up(&self) {
@@ -437,6 +517,84 @@ async fn command_sees_spotify_started_from_the_phone() {
     // «Следующий» приходит от ядра как `related`: играющему Spotify это следующий трек, а не новая волна.
     assert_eq!(p.music("related", json!(null)).await["value"], "Включил следующий трек.");
     assert_eq!(p.wait_log(1).await, ["next"]);
+    p.finish().await;
+}
+
+/// Журнал 28.12, 15:54:29: музыку вернули с телефона, ядро об этом не узнало, и Джарвис остался без динамика.
+#[tokio::test(flavor = "current_thread")]
+async fn music_back_from_another_device_is_told() {
+    let mut p = harness::start("back", None).await;
+    p.playing();
+    let here = std::fs::read_to_string(p.solo.join("now.json")).unwrap();
+    std::fs::write(p.solo.join("now.json"), here.replacen('{', "{\"is_active\":false,", 1)).unwrap();
+    p.device(false);
+    p.listen(300).await;
+    assert!(p.told.is_empty(), "{:?}", p.told);
+    std::fs::write(p.solo.join("now.json"), here.replacen('{', "{\"is_active\":true,", 1)).unwrap();
+    p.device(true);
+    p.listen(500).await;
+    let playing: Vec<_> = p.told.iter().map(|(m, v)| (m.as_str(), v["playing"] == true)).collect();
+    assert_eq!(playing, [("music.state", true)]);
+    p.finish().await;
+}
+
+/// control.sh тратит на паузу 0,4 с, под нагрузкой больше секунды, на «продолжи» — 0,9 с.
+#[tokio::test(flavor = "current_thread")]
+async fn pause_resume_and_next_go_straight_to_soloist() {
+    let mut p = harness::start("direct", None).await;
+    p.playing();
+    std::fs::write(p.solo.join("scripts/control.sh"), "sleep 3\n").unwrap();
+    p.music("state", json!(null)).await;
+    p.music("next", json!(null)).await;
+    p.wait_log(1).await;
+    p.music("pause", json!(null)).await;
+    let asked = std::time::Instant::now();
+    while p.music("state", json!(null)).await["state"]["pcm_released"] == false {
+        ms(20).await;
+    }
+    assert!(asked.elapsed() < Duration::from_millis(600), "{:?}", asked.elapsed());
+    p.music("resume", json!(null)).await;
+    p.wait_log(3).await;
+    assert_eq!(p.direct(), ["next", "pause", "play"]);
+    p.finish().await;
+}
+
+/// Soloist переключил трек, но ответил поздно: второй раз «дальше» не нужно.
+#[tokio::test(flavor = "current_thread")]
+async fn late_answer_does_not_skip_twice() {
+    let mut p = harness::start("latenext", None).await;
+    p.playing();
+    std::fs::write(p.solo.join("mute"), "").unwrap();
+    p.music("state", json!(null)).await;
+    p.music("next", json!(null)).await;
+    ms(1800).await;
+    assert_eq!(p.log(), ["next"]);
+    p.finish().await;
+}
+
+/// Напрямую не вышло — команду выполняет control.sh.
+#[tokio::test(flavor = "current_thread")]
+async fn control_sh_is_the_fallback() {
+    let mut p = harness::start_with("fallback", None, json!({"soloist_ws": "127.0.0.1:1"})).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.music("pause", json!(null)).await;
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    assert!(p.direct().is_empty());
+    p.finish().await;
+}
+
+/// Журнал 28.12, 15:51:46: Soloist принял запуск, но так и не заиграл, а Джарвис уже сказал «Включил».
+#[tokio::test(flavor = "current_thread")]
+async fn silent_start_is_repeated_once() {
+    let mut p = harness::start("silent", None).await;
+    let play = format!("play {LIKED}");
+    p.music("play_liked", json!({"shuffle": false})).await;
+    let plays = |p: &harness::Plug| p.log().iter().filter(|l| **l == play).count();
+    p.polls_while_asked(5000).await;
+    assert_eq!(plays(&p), 1);
+    p.polls_while_asked(9000).await;
+    assert_eq!(plays(&p), 2, "{:?}", p.log());
     p.finish().await;
 }
 
@@ -799,9 +957,10 @@ async fn events_come_back_after_soloist_restarts() {
     p.event("playing");
     p.listen(300).await;
     p.hang_up();
-    p.event("playing");
+    let before = p.told.len();
+    // После подключения Soloist сам присылает состояние.
     p.listen(3000).await;
-    assert_eq!(p.told.len(), 2, "{:?}", p.told);
+    assert_eq!(p.told.len(), before + 1, "{:?}", p.told);
     p.finish().await;
 }
 
@@ -1014,7 +1173,7 @@ async fn done_pause_stays_paused_when_soloist_answers_nothing() {
 /// Soloist не выполнил паузу: ядро должно увидеть, что музыка играет, а не считать её остановленной.
 #[tokio::test(flavor = "current_thread")]
 async fn failed_pause_is_not_reported_as_paused() {
-    let mut p = harness::start("failedpause", None).await;
+    let mut p = harness::start_with("failedpause", None, json!({"soloist_ws": "127.0.0.1:1"})).await;
     p.playing();
     p.music("state", json!(null)).await;
     std::fs::write(p.solo.join("scripts/control.sh"), "exit 1\n").unwrap();

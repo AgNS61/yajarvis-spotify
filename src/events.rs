@@ -1,13 +1,15 @@
 //! События Soloist по его WebSocket: о смене состояния узнаём сразу и без опроса.
 //! `soloist ctl trace` не подходит: в канал он пишет с буфером, и событие приходит вместе со следующим.
 
-use crate::soloist::{SpotState, parse_state};
-use serde_json::Value;
+use crate::soloist::{Op, SpotState, parse_state};
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 const OPEN_WAIT: Duration = Duration::from_secs(5);
+/// Обычно Soloist выполняет команду за 0,1–0,3 с.
+const COMMAND_WAIT: Duration = Duration::from_secs(1);
 /// Длиннее бывает только мусор: очередь занимает около 10 КБ.
 const MAX_EVENT: usize = 1 << 20;
 
@@ -47,10 +49,22 @@ impl Events {
     pub async fn playing(&mut self) -> Option<SpotState> {
         loop {
             let text = self.message().await?;
+            if back_here(&text) {
+                // Музыку вернули с другого устройства. Для Soloist она и так играла: состояние он сам не пришлёт.
+                self.send("get_state").await?;
+            }
             if let Some(sp) = parse(&text).filter(|sp| sp.status == "playing" && !sp.elsewhere) {
                 return Some(sp);
             }
         }
+    }
+
+    async fn send(&mut self, command: &str) -> Option<()> {
+        let text = json!({"type": "command", "command": command}).to_string();
+        // Маска обязательна, нулевая данных не меняет. Команды короче 126 байт: длина в одном байте.
+        let mut frame = vec![0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
+        frame.extend(text.as_bytes());
+        self.stream.write_all(&frame).await.ok()
     }
 
     /// Одно сообщение целиком: длинные Soloist делит на части.
@@ -86,6 +100,57 @@ impl Events {
             }
         }
     }
+}
+
+/// Выполнить команду сразу. `control.sh` ради неё запускает десяток процессов: это 0,4–0,9 с, а под
+/// нагрузкой больше секунды. `None` — команда не для этого пути или не вышло: нужен `control.sh`.
+/// Ответ на паузу значит, что динамик свободен: Soloist закрывает его вместе с событием `paused`.
+pub async fn command(addr: &str, op: &Op) -> Option<()> {
+    let name = match op {
+        Op::Pause => "pause",
+        Op::Resume => "play",
+        Op::Next => "skip_next",
+        _ => return None,
+    };
+    let mut sent = false;
+    match tokio::time::timeout(COMMAND_WAIT, dispatch(addr, name, &mut sent)).await {
+        Ok(done) => done,
+        // Ответ опоздал, но трек, скорее всего, уже сменился: повтор перескочил бы ещё один.
+        Err(_) => (sent && *op == Op::Next).then_some(()),
+    }
+}
+
+async fn dispatch(addr: &str, name: &str, sent: &mut bool) -> Option<()> {
+    let mut ws = Events::handshake(addr).await?;
+    let (mut accepted, mut sounding) = (false, false);
+    loop {
+        let v: Value = serde_json::from_slice(&ws.message().await?).ok()?;
+        match v["type"].as_str()? {
+            kind @ ("playback_state" | "playback_changed") => {
+                sounding = matches!(v["status"].as_str(), Some("playing" | "buffering"));
+                // Первое состояние Soloist присылает сам. Играет другое устройство — его команда не для нас.
+                if kind == "playback_state" && !*sent {
+                    if v["is_active"] == false {
+                        return None;
+                    }
+                    ws.send(name).await?;
+                    *sent = true;
+                }
+            }
+            "command_result" => accepted |= v["command"] == name,
+            "error" => return None,
+            _ => {}
+        }
+        if accepted && !(name == "pause" && sounding) {
+            return Some(());
+        }
+    }
+}
+
+/// Колонка снова стала активным устройством Spotify.
+fn back_here(text: &[u8]) -> bool {
+    text.len() < 1024
+        && serde_json::from_slice::<Value>(text).is_ok_and(|v| v["type"] == "device_changed" && v["is_active"] == true)
 }
 
 /// Состояние целиком несёт только `playback_state`.

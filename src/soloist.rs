@@ -203,6 +203,12 @@ pub struct Soloist {
     dir: PathBuf,
 }
 
+/// glibc из комплекта Soloist при каждом запуске зовёт `rseq`. Ядро Linux на Станции его не знает и пишет
+/// в системный журнал 25 строк: за две минуты опросов они вытесняли из него всё остальное.
+fn without_rseq(cmd: &mut tokio::process::Command) {
+    cmd.env("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
+}
+
 impl Soloist {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Soloist { dir: dir.into() }
@@ -266,6 +272,7 @@ impl Soloist {
     fn ctl_cmd(&self, args: &[&str]) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(self.dir.join("bin/soloist"));
         cmd.args(["ctl", "-w", WS_ADDR]).args(args).env("LD_LIBRARY_PATH", self.dir.join("lib64"));
+        without_rseq(&mut cmd);
         cmd
     }
 
@@ -282,6 +289,7 @@ impl Soloist {
         let verb = args.first().copied().unwrap_or("");
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(self.control_sh()).args(args);
+        without_rseq(&mut cmd);
         match self.run_full(cmd, CALL_TIMEOUT).await {
             Some((st, _, _)) if st.success() => Ok(()),
             // request_state.sh: Soloist не ответил на ctl вовремя, но команду, как правило, принял.

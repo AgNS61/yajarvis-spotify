@@ -43,6 +43,11 @@ const PLAY_BUDGET: Duration = Duration::from_secs(55);
 const FRESH_FOR: Duration = Duration::from_millis(800);
 /// Кэш старше этого перед командой обновляем, подождав не дольше `STATE_BUDGET`.
 const STALE_AFTER: Duration = Duration::from_secs(5);
+/// То же, пока Spotify молчит: ядро спрашивает `state` каждую секунду, даже когда музыки нет, а каждый
+/// опрос Soloist — запуск программы. О начале музыки сразу сообщает `events`.
+const IDLE_FRESH_FOR: Duration = Duration::from_secs(4);
+/// Команде человека кэш молчащего Spotify не старше этого: событие о начале могло потеряться.
+const IDLE_STALE_AFTER: Duration = Duration::from_millis(1500);
 /// Сколько держать последнее состояние, пока Soloist отвечает пусто или молчит.
 const HOLD_LAST: Duration = Duration::from_secs(15);
 /// Ядро спрашивает `state` активного источника раз в секунду; дольше тишины — оно не следит за нами.
@@ -514,6 +519,13 @@ impl Shared {
         }
     }
 
+    /// Spotify молчит, и ничего не меняется: опрашивать его часто незачем.
+    fn idle(&self, sp: Option<&SpotState>) -> bool {
+        sp.is_none_or(|sp| sp.status != "playing")
+            && self.pausing.lock().unwrap().is_none()
+            && { let f = self.flags.lock().unwrap(); f.starting.is_none() && f.held.is_none() }
+    }
+
     /// Состояние без ожидания: из кэша; несвежий кэш обновляется в фоне.
     fn seen(&self) -> Seen {
         let mut seen = self.cache.seen.lock().unwrap().clone();
@@ -528,7 +540,8 @@ impl Shared {
             // Музыка ждёт конца речи. Для ядра она уже играет, иначе оно не пришлёт громкость.
             sp.status = "playing".into();
         }
-        if seen.at.is_none_or(|t| t.elapsed() >= FRESH_FOR) {
+        let fresh_for = if self.idle(seen.sp.as_ref()) { IDLE_FRESH_FOR } else { FRESH_FOR };
+        if seen.at.is_none_or(|t| t.elapsed() >= fresh_for) {
             let me = self.clone();
             tokio::spawn(async move { me.refresh().await });
         }
@@ -537,7 +550,8 @@ impl Shared {
 
     /// Как `seen`, но пустой или старый кэш сначала обновляет, ожидая не дольше `STATE_BUDGET`.
     async fn seen_fresh(&self) -> Seen {
-        self.seen_within(STALE_AFTER).await
+        let sp = self.cache.seen.lock().unwrap().sp.clone();
+        self.seen_within(if self.idle(sp.as_ref()) { IDLE_STALE_AFTER } else { STALE_AFTER }).await
     }
 
     /// Как `seen_fresh`, но кэш старше `age` считается старым.
@@ -737,7 +751,8 @@ impl Shared {
                 return Ok(Done::Raw(json!({"state": self.remote()})));
             }
             Req::Snapshot => {
-                let seen = self.seen_fresh().await;
+                // Открытая панель спрашивает каждые две секунды: ей хватает того же опроса, что и ядру.
+                let seen = self.seen_within(STALE_AFTER).await;
                 let view = self.view(seen.sp.as_ref());
                 if let Some(sp) = &seen.sp {
                     self.refresh_next(&sp.uri);

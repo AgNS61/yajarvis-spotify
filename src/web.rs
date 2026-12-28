@@ -2,7 +2,7 @@
 //! в `spawn_blocking`; чистые части (URL, разбор ответов) тестируются отдельно.
 
 use crate::keys::{self, Keys};
-use crate::pick::{Kind, Pick, pick};
+use crate::pick::{Kind, Pick, artist_name, pick};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
@@ -23,6 +23,11 @@ pub struct Base {
 
 impl Default for Base {
     fn default() -> Self {
+        // Тесты протокола запускают плагин отдельным процессом и подставляют свой Spotify.
+        #[cfg(debug_assertions)]
+        if let Ok(url) = std::env::var("JARVIS_SPOTIFY_API") {
+            return Base { accounts: url.clone(), api: url };
+        }
         Base { accounts: ACCOUNTS.into(), api: API.into() }
     }
 }
@@ -286,7 +291,16 @@ pub async fn search(keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>
 
 pub async fn search_at(base: &Base, keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>, String> {
     let v = app_get(keys, base, search_url(&base.api, query, kind)).await?;
-    Ok(pick(query, kind, &v))
+    let found = pick(query, kind, &v);
+    // «Группа Алиса» в общем поиске не нашлась: ищем исполнителя, без слова «группа».
+    let Some(name) = artist_name(query).filter(|_| kind == Kind::Any && found.is_none()) else { return Ok(found) };
+    for kind in [Kind::Artist, Kind::Any] {
+        let v = app_get(keys, base, search_url(&base.api, &name, kind)).await?;
+        if let Some(p) = pick(&name, kind, &v) {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
 }
 
 /// Запрос с пользовательским токеном и одним повтором на 401.

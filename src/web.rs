@@ -128,24 +128,54 @@ struct Reply {
     body: String,
 }
 
-/// Отказы, при которых входить заново бесполезно: что пишет Spotify и что это значит.
-const REFUSALS: [(&str, &str); 4] = [
-    ("unavailable in this country", "колонка выходит в интернет из страны, где Spotify не работает"),
-    ("not registered", "аккаунта нет в списке User Management вашего приложения Spotify"),
-    ("not be registered", "аккаунта нет в списке User Management вашего приложения Spotify"),
-    ("premium subscription required", "владельцу приложения Spotify нужна подписка Premium"),
+/// Отказы, при которых входить заново бесполезно: что пишет Spotify, что это значит и что делать.
+const REFUSALS: [(&str, &str, &str); 4] = [
+    (
+        "unavailable in this country",
+        "колонка выходит в интернет из страны, где Spotify не работает",
+        "Нужно, чтобы запросы колонки шли через страну, где он работает.",
+    ),
+    ("not registered", NOT_LISTED, ADD_USER),
+    ("not be registered", NOT_LISTED, ADD_USER),
+    ("premium subscription required", "владельцу приложения Spotify нужна подписка Premium", "Когда она появится, всё заработает само."),
 ];
+const NOT_LISTED: &str = "аккаунта нет в списке User Management вашего приложения Spotify";
+const ADD_USER: &str = "Добавьте его на developer.spotify.com/dashboard: ваше приложение, раздел User Management.";
+
+pub const EXPIRED: &str = "вход в Spotify устарел";
+pub const NO_SCOPE: &str = "входу в Spotify не хватает разрешений";
+pub const BAD_KEYS: &str = "Spotify не принимает ключи приложения";
 
 /// Понятная причина отказа, а если её нет — код HTTP.
-fn refused(what: &str, r: &Reply) -> String {
+fn refused(r: &Reply) -> String {
     let body = r.body.to_lowercase();
-    let known = REFUSALS.iter().find(|(said, _)| r.status == 403 && body.contains(said));
-    known.map_or_else(|| format!("{what}HTTP {}", r.status), |(_, why)| why.to_string())
+    let said = |words: &str| body.contains(words);
+    let known = REFUSALS.iter().find(|(words, ..)| r.status == 403 && said(words)).map(|(_, why, _)| *why);
+    match r.status {
+        _ if known.is_some() => known.unwrap_or_default().into(),
+        400 | 401 if said("invalid_client") => BAD_KEYS.into(),
+        400 if said("invalid_grant") => EXPIRED.into(),
+        401 => EXPIRED.into(),
+        403 if said("insufficient client scope") => NO_SCOPE.into(),
+        429 => "слишком много запросов подряд".into(),
+        500..=599 => format!("сбой на стороне Spotify (HTTP {})", r.status),
+        n => format!("HTTP {n}"),
+    }
 }
 
 /// Spotify ответил и отказал: дело не во входе и не в связи.
 pub fn is_refusal(e: &str) -> bool {
-    REFUSALS.iter().any(|(_, why)| *why == e)
+    REFUSALS.iter().any(|(_, why, _)| *why == e)
+}
+
+/// Что делать с отказом.
+pub fn cure(e: &str) -> &'static str {
+    REFUSALS.iter().find(|(_, why, _)| *why == e).map_or("", |(.., cure)| cure)
+}
+
+/// Поможет только новый вход.
+pub fn needs_login(e: &str) -> bool {
+    e == EXPIRED || e == NO_SCOPE
 }
 
 fn http(method: &str, url: &str, auth: &str, form: Option<&[(&str, &str)]>) -> Result<Reply, String> {
@@ -185,9 +215,9 @@ async fn app_token(keys: &Keys, base: &Base) -> Result<String, String> {
     let auth = basic_auth(&keys.client_id, &keys.client_secret);
     let r = blocking(move || http("POST", &url, &auth, Some(&[("grant_type", "client_credentials")]))).await??;
     if !(200..300).contains(&r.status) {
-        return Err(format!("spotify token: HTTP {}", r.status));
+        return Err(refused(&r));
     }
-    let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify token: ответ не разобрать".to_string())?;
+    let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
     let t = parse_token(&v)?;
     store(&APP_TOKEN, &t.access, t.ttl);
     Ok(t.access)
@@ -231,7 +261,7 @@ async fn user_token(keys: &Keys, base: &Base, store_path: &Path) -> Result<Strin
         })
         .await??;
         if (200..300).contains(&r.status) {
-            let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify token: ответ не разобрать".to_string())?;
+            let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
             let t = parse_token(&v)?;
             if let Some(new) = &t.rotated {
                 keys::save_rotated(&keys.refresh_token, new, store_path);
@@ -239,7 +269,7 @@ async fn user_token(keys: &Keys, base: &Base, store_path: &Path) -> Result<Strin
             store(&USER_TOKEN, &t.access, t.ttl);
             return Ok(t.access);
         }
-        last = format!("spotify token: HTTP {}", r.status);
+        last = refused(&r);
         if !is_invalid_grant(r.status, &r.body) {
             break;
         }
@@ -268,7 +298,7 @@ pub async fn exchange_code(base: &Base, keys: &Keys, code: &str, redirect_uri: &
     })
     .await??;
     if !(200..300).contains(&r.status) {
-        return Err(if is_invalid_grant(r.status, &r.body) { "invalid_grant".into() } else { format!("HTTP {}", r.status) });
+        return Err(if is_invalid_grant(r.status, &r.body) { "invalid_grant".into() } else { refused(&r) });
     }
     let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
     let t = parse_token(&v)?;
@@ -288,7 +318,7 @@ pub fn parse_display_name(v: &Value) -> Option<String> {
 
 fn me_reply(r: Reply) -> Result<String, String> {
     if !(200..300).contains(&r.status) {
-        return Err(refused("", &r));
+        return Err(refused(&r));
     }
     let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
     parse_display_name(&v).ok_or_else(|| "нет имени".to_string())
@@ -335,7 +365,7 @@ async fn user_call(keys: &Keys, base: &Base, store_path: &Path, method: &'static
         }
         return Ok(r);
     }
-    Err("spotify: HTTP 401".into())
+    Err(EXPIRED.into())
 }
 
 /// Подходят ли ключи приложения. `Err` — Spotify не ответил, и это не значит, что они неверны.
@@ -345,7 +375,7 @@ pub async fn check_app(base: &Base, keys: &Keys) -> Result<bool, String> {
     match r.status {
         200..=299 => Ok(true),
         400 | 401 => Ok(false),
-        n => Err(format!("HTTP {n}")),
+        _ => Err(refused(&r)),
     }
 }
 
@@ -353,7 +383,7 @@ pub async fn check_app(base: &Base, keys: &Keys) -> Result<bool, String> {
 pub async fn user_get(keys: &Keys, base: &Base, store_path: &Path, url: String) -> Result<Value, (u16, String)> {
     let r = user_call(keys, base, store_path, "GET", url).await.map_err(|e| (0, e))?;
     if !(200..300).contains(&r.status) {
-        return Err((r.status, refused("", &r)));
+        return Err((r.status, refused(&r)));
     }
     serde_json::from_str(&r.body).map_err(|_| (0, "ответ не разобрать".to_string()))
 }
@@ -372,17 +402,17 @@ pub async fn app_get(keys: &Keys, base: &Base, url: String) -> Result<Value, Str
             continue;
         }
         if !(200..300).contains(&r.status) {
-            return Err(refused("spotify search: ", &r));
+            return Err(refused(&r));
         }
-        return serde_json::from_str(&r.body).map_err(|_| "spotify search: ответ не разобрать".to_string());
+        return serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string());
     }
-    Err("spotify search: HTTP 401".into())
+    Err(BAD_KEYS.into())
 }
 
 pub async fn like(keys: &Keys, uri: &str, on: bool, store_path: &Path) -> Result<(), String> {
     let base = Base::default();
     let r = user_call(keys, &base, store_path, if on { "PUT" } else { "DELETE" }, library_url(&base.api, uri)).await?;
-    if (200..300).contains(&r.status) { Ok(()) } else { Err(refused("spotify library: ", &r)) }
+    if (200..300).contains(&r.status) { Ok(()) } else { Err(refused(&r)) }
 }
 
 pub async fn liked_uri(keys: &Keys, store_path: &Path) -> Result<String, String> {
@@ -402,9 +432,9 @@ pub async fn liked_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result
     }
     let r = user_call(keys, base, store_path, "GET", format!("{}/v1/me", base.api)).await?;
     if !(200..300).contains(&r.status) {
-        return Err(refused("spotify me: ", &r));
+        return Err(refused(&r));
     }
-    let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify me: ответ не разобрать".to_string())?;
+    let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
     parse_me(&v).ok_or_else(|| "spotify me: нет id".to_string())
 }
 
@@ -424,9 +454,9 @@ pub async fn wave_uri(keys: &Keys, store_path: &Path) -> Result<String, String> 
 pub async fn wave_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result<String, String> {
     let r = user_call(keys, base, store_path, "GET", tracks_url(&base.api, 1, 0)).await?;
     if !(200..300).contains(&r.status) {
-        return Err(refused("spotify tracks: ", &r));
+        return Err(refused(&r));
     }
-    let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify tracks: ответ не разобрать".to_string())?;
+    let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
     let total = parse_total(&v);
     if total == 0 {
         return Err(EMPTY_LIKED.into());
@@ -434,9 +464,9 @@ pub async fn wave_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result<
     let off = random_u64() % total;
     let r = user_call(keys, base, store_path, "GET", tracks_url(&base.api, 1, off)).await?;
     if !(200..300).contains(&r.status) {
-        return Err(refused("spotify tracks: ", &r));
+        return Err(refused(&r));
     }
-    let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify tracks: ответ не разобрать".to_string())?;
+    let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
     parse_track_id(&v).map(|id| wave_from_id(&id)).ok_or_else(|| "spotify tracks: нет трека".to_string())
 }
 
@@ -444,6 +474,22 @@ pub async fn wave_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn spotify_errors_are_explained() {
+        let why = |status, body: &str| refused(&Reply { status, body: body.into() });
+        assert_eq!(why(400, r#"{"error":"invalid_grant","error_description":"Refresh token revoked"}"#), EXPIRED);
+        assert_eq!(why(401, r#"{"error":{"status":401,"message":"The access token expired"}}"#), EXPIRED);
+        assert_eq!(why(400, r#"{"error":"invalid_client"}"#), BAD_KEYS);
+        assert_eq!(why(401, r#"{"error":"invalid_client","error_description":"Invalid client secret"}"#), BAD_KEYS);
+        assert_eq!(why(403, r#"{"error":{"status":403,"message":"Insufficient client scope"}}"#), NO_SCOPE);
+        assert_eq!(why(429, "Too many requests"), "слишком много запросов подряд");
+        assert_eq!(why(503, "upstream connect error"), "сбой на стороне Spotify (HTTP 503)");
+        assert_eq!(why(403, r#"{"error":{"status":403,"message":"Forbidden."}}"#), "HTTP 403");
+        let country = why(403, "Spotify is unavailable in this country");
+        assert!(is_refusal(&country) && cure(&country).contains("страну"));
+        assert!(!is_refusal(EXPIRED) && !is_refusal(BAD_KEYS));
+    }
 
     #[test]
     fn reset_tokens_clears_both_caches() {

@@ -509,14 +509,29 @@ pub enum Who {
     Failed(String),
 }
 
+const FIX_KEYS: &str = "Скопируйте Client ID и Client Secret ещё раз на вкладке «Приложение».";
+
 /// Что сказать о неподтверждённом входе и поможет ли войти ещё раз.
 fn not_confirmed(e: &str) -> (String, bool) {
     if web::is_refusal(e) {
-        (format!("Вход сохранён, но Spotify отказал: {e}. Входить ещё раз не нужно."), false)
-    } else if e.contains("HTTP 400") || e.contains("HTTP 401") {
-        ("Вход сохранён, но Spotify его не подтвердил. Войдите ещё раз.".into(), true)
+        (format!("Вход сохранён, но Spotify отказал: {e}. {} Входить ещё раз не нужно.", web::cure(e)), false)
+    } else if e == web::BAD_KEYS {
+        (format!("{e}. {FIX_KEYS}"), false)
+    } else if web::needs_login(e) {
+        (format!("Вход сохранён, но Spotify его не подтвердил: {e}. Войдите ещё раз."), true)
     } else {
         (format!("Вход сохранён, но проверить его не удалось: {e}. Попробуйте позже."), false)
+    }
+}
+
+/// Почему вход через страницу не дошёл до конца.
+fn not_finished(e: &str) -> String {
+    if web::is_refusal(e) {
+        format!("Spotify отказал: {e}. {}", web::cure(e))
+    } else if e == web::BAD_KEYS {
+        format!("{e}. {FIX_KEYS}")
+    } else {
+        format!("Вход не завершён: {e}. Попробуйте ещё раз.")
     }
 }
 
@@ -592,11 +607,16 @@ impl Step {
     }
 }
 
+/// Spotify не принимает сохранённые ключи: ни входить, ни ждать нет смысла.
+fn keys_rejected(v: &View) -> bool {
+    matches!(&v.logged, Some(Who::Failed(e)) if e == web::BAD_KEYS)
+}
+
 /// Первый незаконченный шаг.
 fn next_step(v: &View) -> Step {
     if matches!(v.stage, Stage::Running(_)) || matches!(v.player, Player::Missing | Player::LoggedOut) {
         Step::Soloist
-    } else if v.links.is_none() {
+    } else if v.links.is_none() || keys_rejected(v) {
         Step::App
     } else {
         Step::Login
@@ -633,7 +653,12 @@ pub fn render(v: &View) -> String {
         Player::Unknown => ("dim", "проверяется"),
     };
     tab(&mut o, Step::Soloist, step, "1. Плеер", soloist);
-    tab(&mut o, Step::App, step, "2. Приложение", if v.links.is_some() { ("yes", "✓ ключи есть") } else { ("no", "нужны ключи") });
+    let app = match v.links {
+        _ if keys_rejected(v) => ("no", "не подходят"),
+        Some(_) => ("yes", "✓ ключи есть"),
+        None => ("no", "нужны ключи"),
+    };
+    tab(&mut o, Step::App, step, "2. Приложение", app);
     let login = match &v.logged {
         None => ("no", "не выполнен"),
         Some(Who::Failed(_)) => ("no", "не подтверждён"),
@@ -745,8 +770,10 @@ fn soloist_step(o: &mut String, v: &View, csrf: &str) {
 }
 
 fn app_step(o: &mut String, v: &View, csrf: &str) {
-    let have = v.links.is_some();
-    if have {
+    let have = v.links.is_some() && !keys_rejected(v);
+    if keys_rejected(v) {
+        o.push_str("<h2>Замените ключи приложения</h2><p class=lead>Сохранённые ключи Spotify не принимает. Откройте своё приложение, скопируйте Client ID и Client Secret и вставьте их ниже.</p>");
+    } else if have {
         o.push_str("<h2>Ключи приложения сохранены</h2>");
         o.push_str(if v.own_app { "<p class=lead>По ним плагин видит ваши лайки и плейлисты.</p>" } else { "<p class=lead>Плагин взял их из прежних настроек. Можно ввести свои.</p>" });
         o.push_str(&format!("<div class=card><h3>Client ID</h3><p>{}</p><h3>Client Secret</h3><p>Сохранён на колонке, здесь не показывается.</p></div><p><a class=btn href=\"/?step=login\">Дальше</a></p><details><summary>Как создать приложение и заменить ключи</summary>", html_escape(&v.client_id)));
@@ -791,7 +818,15 @@ fn login_step(o: &mut String, v: &View, csrf: &str, logged: bool) {
         o.push_str("<details><summary>Войти ещё раз или другим аккаунтом</summary>");
     } else if let Some((why, relogin)) = failed {
         o.push_str(if relogin { "<h2>Войдите в Spotify</h2>" } else { "<h2>Вход не проверен</h2>" });
-        o.push_str(&format!("<div class=\"msg bad\">{}</div>", e(&why)));
+        // Сразу после входа то же самое уже сказано вверху страницы.
+        if !matches!(&v.flash, Flash::Err(said) if *said == why) {
+            o.push_str(&format!("<div class=\"msg bad\">{}</div>", e(&why)));
+        }
+        if keys_rejected(v) {
+            o.push_str("<p><a class=btn href=\"/?step=app\">К ключам</a></p>");
+        } else if !relogin {
+            o.push_str(&format!("<form method=post action=\"/check\">{csrf}<button type=submit>Проверить ещё раз</button></form>"));
+        }
         if !relogin {
             o.push_str("<details><summary>Войти ещё раз или другим аккаунтом</summary>");
         }
@@ -999,7 +1034,7 @@ impl Login {
                 see(Step::Login, flash)
             }
             ("GET", "/favicon.ico") => Response { status: 204, body: String::new(), cookie: None, location: None },
-            ("POST", "/creds" | "/code" | "/logout" | "/soloist" | "/update" | "/remove") => {
+            ("POST", "/creds" | "/code" | "/check" | "/logout" | "/soloist" | "/update" | "/remove") => {
                 // Форма должна прийти с этой же страницы.
                 let host = req.header("host").unwrap_or("");
                 if !origin_ok(host, req.header("origin"), req.header("referer")) {
@@ -1016,13 +1051,17 @@ impl Login {
                     "/update" => return see(Step::Soloist, self.update()),
                     "/remove" => return see(Step::Manage, self.remove(&form)),
                     "/code" => (Step::Login, self.exchange(form_get(&form, "url"), REDIRECT_URI, now, sid.as_deref()).await),
+                    "/check" => {
+                        self.refresh_name().await;
+                        return see(Step::Login, Flash::None);
+                    }
                     _ => (Step::Manage, self.logout()),
                 };
                 // С ошибкой остаёмся на том же шаге; после ключей идём ко входу.
                 let step = Some(if step == Step::App && !matches!(flash, Flash::Err(_)) { Step::Login } else { step });
                 self.page(flash, step, now, sid.as_deref(), host)
             }
-            (_, "/" | "/callback" | "/favicon.ico" | "/creds" | "/code" | "/logout" | "/soloist" | "/update" | "/remove") => Response::plain(405, "Метод не поддерживается."),
+            (_, "/" | "/callback" | "/favicon.ico" | "/creds" | "/code" | "/check" | "/logout" | "/soloist" | "/update" | "/remove") => Response::plain(405, "Метод не поддерживается."),
             _ => Response::plain(404, "Страница не найдена."),
         }
     }
@@ -1042,9 +1081,9 @@ impl Login {
         // Сразу спрашиваем Spotify: иначе ошибка в ключах всплыла бы только в конце входа.
         let keys = Keys { client_id: id.into(), client_secret: secret.into(), ..Default::default() };
         let unchecked = match web::check_app(&self.base, &keys).await {
-            Ok(true) => false,
+            Ok(true) => None,
             Ok(false) => return Flash::Err("Spotify не принял эти ключи. Скопируйте Client ID и Client Secret ещё раз из настроек приложения.".into()),
-            Err(_) => true,
+            Err(e) => Some(e),
         };
         if self.keys_now().0.client_id != id {
             // Вход привязан к приложению: со сменой приложения старый не подходит.
@@ -1055,7 +1094,11 @@ impl Login {
             return Flash::Err("Не удалось сохранить ключи на колонке.".into());
         }
         self.changed();
-        Flash::Ok(if unchecked { "Ключи сохранены, но Spotify сейчас не ответил. Продолжайте." } else { "Ключи подошли. Остался вход." }.into())
+        match unchecked {
+            None => Flash::Ok("Ключи подошли. Остался вход.".into()),
+            Some(e) if web::is_refusal(&e) => Flash::Err(format!("Ключи сохранены, но Spotify отказал: {e}. {}", web::cure(&e))),
+            Some(e) => Flash::Ok(format!("Ключи сохранены, но проверить их не удалось: {e}. Продолжайте.")),
+        }
     }
 
     async fn exchange(&self, url: &str, redirect: &str, now: Instant, sid: Option<&str>) -> Flash {
@@ -1087,7 +1130,7 @@ impl Login {
             }
             Err(e) => {
                 eprintln!("spotify-плагин: вход через страницу не удался: {e}");
-                return Flash::Err(format!("Spotify не принял запрос ({e}). Проверьте Client ID и Client Secret и попробуйте ещё раз."));
+                return Flash::Err(not_finished(&e));
             }
         };
         self.sessions.lock().unwrap().remove(sid);
@@ -1594,10 +1637,45 @@ mod tests {
         let h = view(Player::Ready, true, true, Some(Who::Known("<script>alert(1)</script>".into())));
         assert!(h.contains("Вход выполнен") && h.contains("&lt;script&gt;alert(1)") && !h.contains("<script>"));
         let failed = |why: &str| view(Player::Ready, true, true, Some(Who::Failed(why.into())));
-        assert!(failed("spotify token: HTTP 400").contains("не подтвердил. Войдите ещё раз."));
+        assert!(failed(web::EXPIRED).contains("не подтвердил: вход в Spotify устарел. Войдите ещё раз."));
+        assert!(!failed(web::BAD_KEYS).contains("Войдите в Spotify</h2>"), "вход тут не поможет");
+        assert!(failed("аккаунта нет в списке User Management вашего приложения Spotify").contains("Добавьте его"));
         let country = failed("колонка выходит в интернет из страны, где Spotify не работает");
         assert!(country.contains("Spotify отказал: колонка выходит") && country.contains("Входить ещё раз не нужно") && !country.contains("Войдите в Spotify"));
         assert!(failed("нет связи со Spotify").contains("Попробуйте позже"));
+    }
+
+    #[test]
+    fn rejected_keys_lead_to_the_key_fields() {
+        let h = view(Player::Ready, true, true, Some(Who::Failed(web::BAD_KEYS.into())));
+        assert!(h.contains("не подходят") && !h.contains("ключи есть"));
+        assert!(h.contains("Замените ключи приложения") && !h.contains("Ключи приложения сохранены"));
+        let (form, folded) = (h.find("action=\"/creds\"").unwrap(), h.find("Как создать приложение"));
+        assert!(folded.is_none_or(|at| at > form), "поля видны сразу");
+        let login = on(Step::Login, Player::Ready, true, Some(Who::Failed(web::BAD_KEYS.into())), Stage::Idle);
+        assert!(login.contains("href=\"/?step=app\">К ключам") && !login.contains("/check"));
+        let country = on(Step::Login, Player::Ready, true, Some(Who::Failed("колонка выходит в интернет из страны, где Spotify не работает".into())), Stage::Idle);
+        assert!(country.contains("action=\"/check\"") && country.contains("Проверить ещё раз"));
+    }
+
+    #[test]
+    fn refusal_right_after_login_is_said_once() {
+        let why = "колонка выходит в интернет из страны, где Spotify не работает";
+        let page = |flash| {
+            let links = Some(Links { bridge: "https://b".into(), paste: "https://p".into() });
+            let (step, logged) = (Some(Step::Login), Some(Who::Failed(why.into())));
+            render(&View { csrf: "c".into(), flash, logged, own_app: true, sources: Sources::default(), links, player: Player::Ready, stage: Stage::Idle, step, client_id: "id".into(), soloist: true, version: None, expiry: Expiry::Fine })
+        };
+        let twice = page(Flash::Err(not_confirmed(why).0));
+        assert_eq!(twice.matches(why).count(), 1);
+        assert_eq!(page(Flash::None).matches(why).count(), 1);
+    }
+
+    #[test]
+    fn unfinished_login_is_explained() {
+        assert_eq!(not_finished(web::BAD_KEYS), "Spotify не принимает ключи приложения. Скопируйте Client ID и Client Secret ещё раз на вкладке «Приложение».");
+        assert!(not_finished("колонка выходит в интернет из страны, где Spotify не работает").starts_with("Spotify отказал: колонка выходит"));
+        assert_eq!(not_finished("нет связи со Spotify"), "Вход не завершён: нет связи со Spotify. Попробуйте ещё раз.");
     }
 
     #[test]

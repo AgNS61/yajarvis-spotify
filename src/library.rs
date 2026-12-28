@@ -118,7 +118,7 @@ impl Api<'_> {
         let liked = liked.map_err(|(_, e)| e)?;
         let (playlists, error) = match lists {
             Ok(pages) => (pages.iter().flat_map(|p| containers(p, "playlist")).collect(), String::new()),
-            Err((401 | 403, _)) => (Vec::new(), RELOGIN.to_string()),
+            Err((401 | 403, e)) if !web::is_refusal(&e) => (Vec::new(), RELOGIN.to_string()),
             Err((_, e)) => (Vec::new(), e),
         };
         let saved = |p: &Value| p.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(|i| container(i.get("album")?, "album")).collect::<Vec<_>>();

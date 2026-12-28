@@ -236,8 +236,13 @@ async fn stub_spotify(log: Arc<std::sync::Mutex<Vec<String>>>) -> Base {
     Base { accounts: format!("http://127.0.0.1:{port}"), api: format!("http://127.0.0.1:{port}") }
 }
 
+/// Токены Spotify у процесса общие: тесты, которые за ними ходят, идут по одному.
+static TOKENS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "current_thread")]
 async fn get_makes_no_outbound_calls() {
+    let _alone = TOKENS.lock().await;
+    spotify_core::web::reset_tokens();
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let base = stub_spotify(log.clone()).await;
     let dir = tmpdir("noget");
@@ -347,4 +352,24 @@ async fn soloist_keys_login_by_pasted_address() {
         assert!(ex.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback") && ex.contains(GOOD_AUTH));
     }
     assert!(raw(addr, &post_c("/code", &form("GOODCODE12345"), &sid)).await.contains("Вход устарел"), "state одноразовый");
+}
+
+/// Причину устранили: страница проверяет вход заново, не уходя в панель.
+#[tokio::test(flavor = "current_thread")]
+async fn check_button_asks_spotify_again() {
+    let _alone = TOKENS.lock().await;
+    spotify_core::web::reset_tokens();
+    let log = Arc::new(std::sync::Mutex::new(vec![]));
+    let base = stub_spotify(log.clone()).await;
+    let dir = tmpdir("check");
+    let settings = json!({"client_id": "cid", "client_secret": "sec", "refresh_token": "REFRESH-NEW"});
+    let login = Arc::new(Login::new(dir, settings.as_object().unwrap().clone(), base, Box::new(|_| {})));
+    let (addr, _h) = login::serve(login.clone(), login::bind("127.0.0.1:0".parse().unwrap()).unwrap()).unwrap();
+    assert!(raw(addr, &post("/check", "csrf=wrong")).await.starts_with("HTTP/1.1 403"));
+    assert!(log.lock().unwrap().is_empty());
+    let r = raw(addr, &post("/check", &format!("csrf={}", login.csrf()))).await;
+    assert!(r.starts_with("HTTP/1.1 303") && r.contains("Location: /?step=login\r\n"), "{r}");
+    let r = raw(addr, b"GET /?step=login HTTP/1.1\r\nHost: 127.0.0.1:8899\r\n\r\n").await;
+    assert!(r.contains("Вход выполнен") && r.contains("Аня"), "{r}");
+    assert!(log.lock().unwrap().iter().any(|q| q.starts_with("GET /v1/me ")));
 }

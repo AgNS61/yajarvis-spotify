@@ -213,7 +213,7 @@ mod harness {
         let mut stdout = child.stdout.take().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut settings = json!({"soloist_dir": sdir, "login_page": false, "liked_uri": "spotify:user:fake:collection",
-            "soloist_ws": listener.local_addr().unwrap().to_string()});
+            "soloist_ws": listener.local_addr().unwrap().to_string(), "asound_dir": root.join("asound").display().to_string()});
         for (k, v) in extra.as_object().unwrap() {
             settings[k] = v.clone();
         }
@@ -281,6 +281,12 @@ mod harness {
         /// Команды, которые пришли Soloist напрямую, а не через control.sh.
         pub fn direct(&self) -> Vec<String> {
             std::fs::read_to_string(self.solo.join("direct")).unwrap_or_default().lines().map(String::from).collect()
+        }
+        /// Состояние динамика, как его пишет ядро Linux: `closed`, `state: RUNNING`, `state: PREPARED`.
+        pub fn speaker(&self, state: &str) {
+            let dir = self.root.join("asound/card0/pcm0p/sub0");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("status"), format!("{state}\n")).unwrap();
         }
         /// Soloist перезапускают.
         pub fn hang_up(&self) {
@@ -556,6 +562,43 @@ async fn pause_resume_and_next_go_straight_to_soloist() {
     p.music("resume", json!(null)).await;
     p.wait_log(3).await;
     assert_eq!(p.direct(), ["next", "pause", "play"]);
+    p.finish().await;
+}
+
+/// 28.12: «продолжи» открывало динамик, когда его закрывал чужой звук, и музыка шла без звука.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_waits_until_the_speaker_is_free() {
+    let mut p = harness::start("free", None).await;
+    p.playing();
+    p.speaker("closed");
+    p.music("state", json!(null)).await;
+    p.music("pause", json!(null)).await;
+    p.wait_log(1).await;
+    p.speaker("state: RUNNING");
+    p.music("resume", json!(null)).await;
+    ms(500).await;
+    assert_eq!(p.direct(), ["pause"], "динамик ещё занят");
+    p.speaker("closed");
+    let freed = std::time::Instant::now();
+    p.wait_log(2).await;
+    assert_eq!(p.direct(), ["pause", "play"]);
+    assert!(freed.elapsed() > Duration::from_millis(250) && freed.elapsed() < Duration::from_millis(700), "{:?}", freed.elapsed());
+    p.finish().await;
+}
+
+/// Трек идёт, а динамик не играет: перезапускаем звук, но не бесконечно.
+#[tokio::test(flavor = "current_thread")]
+async fn silent_music_is_restarted() {
+    let mut p = harness::start("mutefix", None).await;
+    p.playing();
+    p.speaker("state: RUNNING");
+    p.polls_while_asked(3500).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    p.speaker("state: PREPARED");
+    p.polls_while_asked(1200).await;
+    assert!(p.log().is_empty(), "Soloist может ещё открывать динамик: {:?}", p.log());
+    p.polls_while_asked(9000).await;
+    assert_eq!(p.log(), ["pause", "play", "pause", "play"]);
     p.finish().await;
 }
 

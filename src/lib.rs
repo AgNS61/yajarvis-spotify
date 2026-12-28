@@ -7,5 +7,6 @@ pub mod pick;
 pub mod setup;
 pub mod plugin;
 pub mod soloist;
+pub mod speaker;
 pub mod start;
 pub mod web;

@@ -7,6 +7,7 @@ use crate::login::{self, Login, OnChange, Player};
 use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::pick::Kind;
 use crate::soloist::{Op, Reach, Soloist, SpotState, WS_ADDR};
+use crate::speaker::{ASOUND, Speaker};
 use crate::start::run_start;
 use crate::web;
 use jarvis_plugin_sdk::process::HostLink;
@@ -87,6 +88,10 @@ const ONLY_OWN_BUDGET: Duration = Duration::from_secs(15);
 const RESTART_EVERY: Duration = Duration::from_secs(5);
 /// Дольше этого повторяемый трек не стоит в конце сам: он застрял.
 const STUCK_AFTER: Duration = Duration::from_millis(1500);
+/// Столько трек должен идти без звука, чтобы перезапустить звук: обычно динамик открывается за полсекунды.
+const SILENT_FOR: Duration = Duration::from_secs(2);
+/// Сколько раз подряд перезапускать звук. Не помогло — он, может быть, идёт мимо динамика колонки.
+const REVIVALS: u8 = 2;
 const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
 const NO_LIKES: &str = "В любимом Spotify пока пусто: поставьте лайк хотя бы одному треку.";
 const WHICH_PLAYLIST: &str = "Какой плейлист включить в Spotify? Назовите его.";
@@ -192,6 +197,9 @@ struct Flags {
     at_end: Option<Instant>,
     /// Когда перезапускали застрявший повтор.
     restarted: Option<Instant>,
+    /// С какого времени трек идёт, а динамик молчит, и сколько раз звук уже перезапускали.
+    silent: Option<Instant>,
+    revived: u8,
     /// Номер последней просьбы, которая решает, что играть. Поиск по фразе, пока он шёл, могла обогнать другая.
     asked: u64,
     /// Когда ядро последний раз просило что-то включить.
@@ -332,6 +340,7 @@ struct Shared {
     reported_active: Arc<AtomicBool>,
     pausing: Arc<Mutex<Option<Pausing>>>,
     level: Arc<tokio::sync::watch::Sender<Level>>,
+    speaker: Arc<Speaker>,
     /// Ядро шлёт запросы параллельно, а запуск и пауза должны идти в том порядке, в каком их просили.
     orders: Arc<tokio::sync::Mutex<()>>,
 }
@@ -642,6 +651,7 @@ impl Shared {
         };
         if let Some(sp) = &seen.sp {
             self.mind_repeat(sp.repeat_at_end());
+            self.mind_silence(sp);
         }
         let mut cached = self.cache.seen.lock().unwrap();
         if seen.sp.is_some() {
@@ -680,6 +690,30 @@ impl Shared {
             eprintln!("spotify-плагин: повтор застрял в конце трека, включаю сначала");
             self.order(Op::Seek(0));
         }
+    }
+
+    /// Трек идёт, а динамик молчит: Soloist не смог его открыть и сам не попробует. Перезапускаем звук.
+    fn mind_silence(&self, sp: &SpotState) {
+        let playing = sp.status == "playing" && !sp.buffering && !sp.elsewhere;
+        let silent = playing && self.speaker.is_silent();
+        {
+            let mut f = self.flags.lock().unwrap();
+            if !silent {
+                f.silent = None;
+                if playing {
+                    f.revived = 0;
+                }
+                return;
+            }
+            if f.silent.get_or_insert_with(Instant::now).elapsed() < SILENT_FOR || f.revived >= REVIVALS {
+                return;
+            }
+            f.silent = None;
+            f.revived += 1;
+        }
+        eprintln!("spotify-плагин: музыка идёт без звука, перезапускаю звук");
+        self.order(Op::Pause);
+        self.order(Op::Resume);
     }
 
     /// Spotify молчит, и ничего не меняется: опрашивать его часто незачем.
@@ -1242,11 +1276,19 @@ enum Done {
 }
 
 /// Исполнитель очереди команд Soloist: по одной, по порядку, затем опрос состояния.
-fn spawn_queue(cache: Arc<Cache>, pausing: Arc<Mutex<Option<Pausing>>>, addr: String) -> tokio::sync::mpsc::UnboundedSender<Order> {
+fn spawn_queue(
+    cache: Arc<Cache>,
+    pausing: Arc<Mutex<Option<Pausing>>>,
+    speaker: Arc<Speaker>,
+    addr: String,
+) -> tokio::sync::mpsc::UnboundedSender<Order> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Order>();
     tokio::spawn(async move {
         while let Some(Order { soloist, op, quick }) = rx.recv().await {
             let pause = matches!(op, Op::Pause);
+            if quick && op == Op::Resume {
+                speaker.free().await;
+            }
             let direct = quick && crate::events::command(&addr, &op).await.is_some();
             match if direct { Ok(()) } else { soloist.cmd(op).await } {
                 Ok(()) if pause => {
@@ -1332,14 +1374,16 @@ impl SpotifyPlugin {
     pub fn new(settings: &Map<String, Value>, core: Option<HostLink>) -> Self {
         let cache = Arc::new(Cache::default());
         let pausing = Arc::new(Mutex::new(None));
-        // Другой адрес бывает только в тестах.
+        // Другой адрес и другая папка бывают только в тестах.
         let addr = settings.get("soloist_ws").and_then(Value::as_str).unwrap_or(WS_ADDR).to_string();
+        let speaker = Arc::new(Speaker::new(settings.get("asound_dir").and_then(Value::as_str).unwrap_or(ASOUND)));
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
             shelf: Arc::new(Mutex::new(Shelf::default())),
-            queue: spawn_queue(cache, pausing.clone(), addr.clone()),
+            queue: spawn_queue(cache, pausing.clone(), speaker.clone(), addr.clone()),
+            speaker,
             pausing,
             level: Arc::new(tokio::sync::watch::channel(Level::default()).0),
             polled: Arc::new(Mutex::new(None)),

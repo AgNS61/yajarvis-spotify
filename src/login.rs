@@ -15,6 +15,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 pub const PORT: u16 = 8899;
+/// Если основной занят: на Станции Мини 1 его держит сама система. Оба знает страница возврата (`docs/index.html`).
+pub const FALLBACK_PORT: u16 = 8898;
 /// Старый адрес возврата: на нём ничего нет, адрес страницы с ошибкой человек копирует сам.
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 /// Страница, которая возвращает браузер на колонку (`docs/index.html`, GitHub Pages): Spotify не
@@ -1096,7 +1098,7 @@ impl Login {
     pub async fn card_action(&self, action: &str, url: Option<&str>) -> String {
         match (action, url) {
             ("login", Some(url)) => format!("Откройте в браузере: {url}"),
-            ("login", None) => format!("Не получилось открыть страницу входа: порт {PORT} на колонке занят."),
+            ("login", None) => format!("Не получилось открыть страницу входа: порты {PORT} и {FALLBACK_PORT} на колонке заняты."),
             ("status", _) => {
                 self.refresh_name().await;
                 let (keys, src) = self.keys_now();
@@ -1231,6 +1233,14 @@ async fn connection(login: Arc<Login>, mut s: TcpStream, peer: SocketAddr) {
     send(&mut s, &resp).await;
 }
 
+/// Занимает основной порт, а если он занят — запасной.
+pub fn bind_with_fallback(addr: SocketAddr, fallback: u16) -> std::io::Result<TcpListener> {
+    match bind(addr) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bind(SocketAddr::new(addr.ip(), fallback)),
+        result => result,
+    }
+}
+
 /// Занимает порт (синхронно, чтобы ошибку увидеть сразу). Нужен контекст tokio.
 pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let l = std::net::TcpListener::bind(addr)?;
@@ -1264,6 +1274,25 @@ pub fn serve(login: Arc<Login>, listener: TcpListener) -> std::io::Result<(Socke
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn busy_port_gives_way_to_the_spare_one() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary = occupied.local_addr().unwrap();
+        let spare = bind_with_fallback(primary, 0).unwrap();
+        assert_ne!(spare.local_addr().unwrap().port(), primary.port());
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = bind_with_fallback(primary, second.local_addr().unwrap().port()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    /// Страница возврата пускает только на порты мастера: сменили порт здесь — смените и там.
+    #[test]
+    fn return_page_knows_both_ports() {
+        let page = include_str!("../docs/index.html");
+        assert_eq!((PORT, FALLBACK_PORT), (8899, 8898));
+        assert_eq!(page.matches(":889[89]$").count(), 2);
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()

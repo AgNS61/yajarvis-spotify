@@ -1227,7 +1227,8 @@ impl Shared {
         }
         let Some(phrase) = music::phrase(&text) else {
             // Иначе ядро примет фразу за сценарий Алисы: оборвёт ответ или спросит её вместо модели.
-            return (music::shuffles_named(&text) || music::asks_playlists(&text)).then(|| json!({"passthrough": true}));
+            let for_model = music::shuffles_named(&text) || music::asks_playlists(&text) || music::names_music(&text);
+            return for_model.then(|| json!({"passthrough": true}));
         };
         match phrase {
             Phrase::Shuffle(on) => {

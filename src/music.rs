@@ -345,6 +345,22 @@ pub fn shuffles_named(text: &str) -> bool {
     text.split_whitespace().any(|w| PLAY_VERBS.contains(&w)) && SHUFFLE_MARKERS.iter().any(|m| text.contains(m))
 }
 
+/// «Включи группу Скриптонит», «включи мою любимую»: речь точно о музыке. Если умный дом работает через
+/// Алису, ядро любое «включи …» считает командой умного дома и отдаёт ей, а она ищет песню сама.
+/// «Группу ламп» и просьбы к другим сервисам не трогаем.
+pub fn names_music(text: &str) -> bool {
+    // Лайки и плейлисты ядро разбирает само и отдаёт модели.
+    const MUSIC: &[&str] = &["песн", "трек", "альбом", "любим"];
+    const NOT_OURS: &[&str] = &[
+        "яндекс", "ютуб", "ютьюб", "youtube", "у алисы", "на алисе", "радио", "подкаст", "сценари", "режим", "устройств", "свет", "ламп", "люстр", "лент", "торшер",
+        "розетк", "телевизор", "кондиц", "кондер", "вентилятор", "обогрев", "увлажнит", "очистит", "пылесос", "робот", "чайник", "штор", "занавес",
+    ];
+    let mut words = text.split_whitespace();
+    let asked = words.next().is_some_and(|w| PLAY_VERBS.contains(&w));
+    let music = |w: &str| MUSIC.iter().any(|m| w.starts_with(m)) || matches!(w, "музыка" | "музыку" | "музыки" | "музычку") || crate::pick::names_artist_next(w);
+    asked && words.any(music) && !NOT_OURS.iter().any(|w| text.contains(w))
+}
+
 /// «Какие у меня плейлисты»: ядро отдаёт такой вопрос Алисе, а она наших плейлистов не знает.
 pub fn asks_playlists(text: &str) -> bool {
     text.starts_with("какие ") && text.contains(" плейлист") && !text.contains("яндекс")

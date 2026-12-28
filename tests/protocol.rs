@@ -1118,6 +1118,26 @@ async fn named_shuffle_request_goes_to_the_model() {
     p.finish().await;
 }
 
+/// Журнал 28.12, 17:50:57: «включи группу скриптонит» ядро приняло за умный дом и отдало Алисе, а она
+/// ответила «Нет настроек Спотифай».
+#[tokio::test(flavor = "current_thread")]
+async fn music_requests_go_to_the_model_and_smart_home_does_not() {
+    let mut p = harness::start("music-or-home", None).await;
+    for music in [
+        "включи группу скриптонит", "включи группу алиса", "Включи песню скриптонита", "поставь альбом 2004", "включи мою любимую",
+        "включи какую-нибудь музыку", "включи певицу земфиру", "включи трек группа крови",
+    ] {
+        assert_eq!(p.call("command", json!(music)).await, json!({"passthrough": true}), "{music}");
+    }
+    for other in [
+        "включи свет", "включи группу света на кухне", "включи группу ламп", "включи чайник", "включи скриптонита", "выключи группу люстр",
+        "включи группу кино в яндекс музыке", "включи песню на ютубе", "включи любимый сценарий", "включи песню у алисы", "поставь любимый свет", "включи музыкальный центр",
+    ] {
+        assert_eq!(p.call("command", json!(other)).await, json!(null), "{other}");
+    }
+    p.finish().await;
+}
+
 /// Лог 28.12, 15:44:03: «какие у меня плейлисты в спотифай» ядро отдало Алисе, до инструмента не дошло.
 #[tokio::test(flavor = "current_thread")]
 async fn question_about_playlists_goes_to_the_model() {

@@ -34,6 +34,11 @@ const ARTIST_WORDS: &[&str] = &[
     "группа", "группы", "группу", "исполнитель", "исполнителя", "певец", "певца", "певица", "певицу", "певицы", "артист", "артиста",
 ];
 
+/// После этого слова называют исполнителя: «группа», «певицу».
+pub fn names_artist_next(word: &str) -> bool {
+    ARTIST_WORDS.contains(&word)
+}
+
 /// «Группа Алиса», «песни группы Алиса» → «алиса».
 pub fn artist_name(query: &str) -> Option<String> {
     let q = norm(query);

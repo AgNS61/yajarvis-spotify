@@ -266,7 +266,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jarvis-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/newfpv/YaJarvis?tag=v0.10.18#a216619b3229e33d148c0b318193aab4b0c957f1"
+source = "git+https://github.com/newfpv/YaJarvis?tag=v0.11.8#6e88ee9b94fb67c7fd56aec41370858a7e18f014"
 dependencies = [
  "serde_json",
  "tokio",

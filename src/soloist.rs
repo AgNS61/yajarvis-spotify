@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-const WS_ADDR: &str = "127.0.0.1:9090";
+pub const WS_ADDR: &str = "127.0.0.1:9090";
 const NOW_TIMEOUT: Duration = Duration::from_secs(4);
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const ACTIVATE_PAUSE: Duration = Duration::from_millis(300);
@@ -42,7 +42,7 @@ pub fn parse_upcoming(json: &str) -> Vec<SpotState> {
     v.get("upcoming").and_then(Value::as_array).into_iter().flatten().filter_map(parse_state).collect()
 }
 
-fn parse_state(v: &Value) -> Option<SpotState> {
+pub(crate) fn parse_state(v: &Value) -> Option<SpotState> {
     let item = v.get("item")?;
     let uri = item.get("uri")?.as_str()?.to_string();
     if uri.is_empty() {

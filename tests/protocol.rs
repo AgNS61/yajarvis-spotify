@@ -16,15 +16,15 @@ async fn init_then_command_then_shutdown() {
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
 
-    write_frame(&mut stdin, &json!({"method":"init","params":{"api":1,"info":{},"settings":{"login_page":false}}})).await.unwrap();
+    write_frame(&mut stdin, &json!({"id":1,"method":"init","params":{"api":2,"info":{},"settings":{"login_page":false}}})).await.unwrap();
     let reply = read_frame(&mut stdout).await.unwrap();
-    assert_eq!(reply["result"]["api"], 1);
+    assert_eq!(reply["result"]["api"], 2);
     assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 1);
 
-    write_frame(&mut stdin, &json!({"method":"command","params":"привет"})).await.unwrap();
-    assert_eq!(read_frame(&mut stdout).await.unwrap(), json!({"result":null}));
+    write_frame(&mut stdin, &json!({"id":2,"method":"command","params":"привет"})).await.unwrap();
+    assert_eq!(read_frame(&mut stdout).await.unwrap(), json!({"id":2,"result":null}));
 
-    write_frame(&mut stdin, &json!({"method":"shutdown","params":null})).await.unwrap();
+    write_frame(&mut stdin, &json!({"id":3,"method":"shutdown","params":null})).await.unwrap();
     let status = child.wait().await.unwrap();
     assert!(status.success());
     let _ = std::fs::remove_dir_all(&dir);
@@ -46,6 +46,43 @@ mod harness {
         /// Джарвис говорит: ядро приглушает музыку.
         pub talking: bool,
         level: Option<f64>,
+        ids: u64,
+        /// Что плагин сам сообщил ядру: метод и параметры.
+        pub told: Vec<(String, Value)>,
+        replies: std::collections::HashMap<u64, Value>,
+        /// События Soloist; `None` рвёт соединение.
+        events: tokio::sync::mpsc::UnboundedSender<Option<String>>,
+    }
+
+    /// WebSocket Soloist: длинное сообщение приходит двумя частями, между ними ping.
+    async fn soloist_ws(listener: tokio::net::TcpListener, mut events: tokio::sync::mpsc::UnboundedReceiver<Option<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        fn frame(first: u8, data: &[u8]) -> Vec<u8> {
+            let mut f = vec![first];
+            if data.len() < 126 {
+                f.push(data.len() as u8);
+            } else {
+                f.push(126);
+                f.extend((data.len() as u16).to_be_bytes());
+            }
+            f.extend(data);
+            f
+        }
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut hello = Vec::new();
+            while !hello.ends_with(b"\r\n\r\n") {
+                hello.push(s.read_u8().await.unwrap());
+            }
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+            while let Some(Some(text)) = events.recv().await {
+                let (a, b) = text.as_bytes().split_at(text.len() / 2);
+                let frames = [frame(0x01, a), frame(0x89, b"hi"), frame(0x80, b)].concat();
+                s.write_all(&frames).await.unwrap();
+                let mut pong = [0; 8];
+                s.read_exact(&mut pong).await.unwrap();
+                assert_eq!(pong, *b"\x8a\x82\0\0\0\0hi");
+            }
+        }
     }
 
     /// Заглушка Soloist: control.sh пишет аргументы в `log`, `soloist ctl … now --json` печатает `now.json`.
@@ -102,20 +139,72 @@ mod harness {
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
-        let mut settings = json!({"soloist_dir": sdir, "login_page": false, "liked_uri": "spotify:user:fake:collection"});
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut settings = json!({"soloist_dir": sdir, "login_page": false, "liked_uri": "spotify:user:fake:collection",
+            "soloist_ws": listener.local_addr().unwrap().to_string()});
         for (k, v) in extra.as_object().unwrap() {
             settings[k] = v.clone();
         }
-        write_frame(&mut stdin, &json!({"method":"init","params":{"api":1,"info":{},"settings":settings}})).await.unwrap();
+        write_frame(&mut stdin, &json!({"id":0,"method":"init","params":{"api":2,"info":{},"settings":settings}})).await.unwrap();
+        let (events, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(soloist_ws(listener, rx));
         let reply = read_frame(&mut stdout).await.unwrap();
         let tools = reply["result"]["tools"].clone();
-        Plug { root, solo, child, stdin, stdout, tools, talking: false, level: None }
+        Plug { root, solo, child, stdin, stdout, tools, talking: false, level: None, ids: 0, told: vec![], replies: Default::default(), events }
     }
 
     impl Plug {
         pub async fn call(&mut self, method: &str, params: Value) -> Value {
-            write_frame(&mut self.stdin, &json!({"method":method,"params":params})).await.unwrap();
-            read_frame(&mut self.stdout).await.unwrap()["result"].clone()
+            let id = self.send(method, params).await;
+            self.reply(id).await
+        }
+        /// Отправить запрос, не дожидаясь ответа: ядро шлёт их параллельно.
+        pub async fn send(&mut self, method: &str, params: Value) -> u64 {
+            self.ids += 1;
+            write_frame(&mut self.stdin, &json!({"id":self.ids,"method":method,"params":params})).await.unwrap();
+            self.ids
+        }
+        pub async fn reply(&mut self, id: u64) -> Value {
+            loop {
+                if let Some(v) = self.replies.remove(&id) {
+                    return v;
+                }
+                self.frame().await;
+            }
+        }
+        /// Один кадр от плагина: ответ или его собственный вызов ядра.
+        async fn frame(&mut self) {
+            let mut f = read_frame(&mut self.stdout).await.unwrap();
+            let id = f["id"].as_u64().unwrap();
+            if let Some(method) = f["method"].as_str().map(String::from) {
+                self.told.push((method, f["params"].take()));
+                write_frame(&mut self.stdin, &json!({"id":id,"result":null})).await.unwrap();
+            } else {
+                self.replies.insert(id, f["result"].take());
+            }
+        }
+        /// Читать всё, что плагин пришлёт за это время.
+        pub async fn listen(&mut self, ms: u64) {
+            // Кадр читаем целиком: оборванное чтение сбило бы поток.
+            let until = Instant::now() + std::time::Duration::from_millis(ms);
+            while Instant::now() < until {
+                self.call("ping", json!(null)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        /// Soloist сообщил о новом состоянии.
+        pub fn event(&self, status: &str) {
+            let now: Value = serde_json::from_str(include_str!("fixtures/now_playing.json")).unwrap();
+            let mut event = json!({"type": "playback_state", "status": status});
+            for k in ["item", "context", "options"] {
+                event[k] = now[k].clone();
+            }
+            self.events.send(Some(json!({"type": "playback_changed", "status": status}).to_string())).unwrap();
+            self.events.send(Some(event.to_string())).unwrap();
+        }
+        /// Soloist перезапускают.
+        pub fn hang_up(&self) {
+            self.events.send(None).unwrap();
         }
         pub async fn music(&mut self, op: &str, args: Value) -> Value {
             let r = self.call("music", json!({"op":op,"args":args})).await;
@@ -162,7 +251,7 @@ mod harness {
             self.log()
         }
         pub async fn finish(mut self) {
-            write_frame(&mut self.stdin, &json!({"method":"shutdown","params":null})).await.unwrap();
+            self.send("shutdown", json!(null)).await;
             let _ = self.child.wait().await;
             let _ = std::fs::remove_dir_all(&self.root);
         }
@@ -274,6 +363,7 @@ async fn artist_starts_with_popular_songs() {
     let mut p = harness::start("artist", None).await;
     p.music("play_id", json!({"id": "spotify:artist:xyz", "title": "Кино"})).await;
     assert_eq!(p.wait_log(2).await, ["shuffle off", "play spotify:artist:xyz"]);
+    p.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -281,6 +371,7 @@ async fn track_keeps_the_shuffle_mode() {
     let mut p = harness::start("trackmode", None).await;
     p.music("play_id", json!({"id": "spotify:track:xyz", "title": "Кукушка"})).await;
     assert_eq!(p.wait_log(1).await, ["play spotify:track:xyz"]);
+    p.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -535,44 +626,73 @@ async fn music_waits_for_the_end_of_the_dialog() {
     p.finish().await;
 }
 
-/// Лог 25.12, 05:11:37: после перезапуска ядро не знает, что играет Spotify, и паузу не ставит.
-/// Динамик занят, голоса нет. Паузу на время разговора ставит сам плагин.
+/// Лог 25.12, 05:11:37: после перезапуска ядро не знало, что играет Spotify, и не ставило паузу под голос.
+/// То же, если музыку включили с телефона. Плагин сообщает ядру сам.
 #[tokio::test(flavor = "current_thread")]
-async fn plugin_frees_the_speaker_when_the_core_lost_spotify() {
-    let mut p = harness::start("borrow", None).await;
+async fn core_is_told_when_spotify_starts_on_its_own() {
+    let mut p = harness::start("told", None).await;
+    p.listen(500).await;
+    assert!(p.told.is_empty(), "Soloist молчит: {:?}", p.told);
     p.playing();
-    dialog(&mut p, "listening").await;
-    assert_eq!(p.wait_log(1).await, ["pause"]);
-    dialog(&mut p, "speaking_start").await;
-    dialog(&mut p, "ended").await;
-    assert_eq!(p.wait_log(2).await, ["pause", "play"]);
+    p.event("playing");
+    p.listen(500).await;
+    let (method, state) = p.told.first().expect("ядро ничего не узнало");
+    assert_eq!(method, "music.state");
+    assert_eq!((&state["active"], &state["playing"]), (&json!(true), &json!(true)), "{state}");
+    assert_eq!(state["cur"]["Title"], "ONLY POSITIVE");
+    assert_eq!(p.told.len(), 1, "одно событие — одно сообщение: {:?}", p.told);
+    p.event("paused");
+    p.listen(300).await;
+    assert_eq!(p.told.len(), 1, "пауза чужой источник не вытесняет: {:?}", p.told);
     p.finish().await;
 }
 
-/// Во время такой паузы просьбы человека важнее: «дальше», «пауза», другая музыка.
+/// Soloist обновили или перезапустили: плагин подключается к нему снова.
 #[tokio::test(flavor = "current_thread")]
-async fn requests_win_over_the_plugins_own_pause() {
-    for (what, sent) in [
-        ("дальше", vec!["next".to_string(), "play".into()]),
-        ("пауза", vec!["pause".into()]),
-        ("play_liked", vec!["shuffle off".into(), format!("play {LIKED}")]),
-    ] {
-        let mut p = harness::start(&format!("borrow{}", sent.len() + what.len()), None).await;
-        p.playing();
-        dialog(&mut p, "listening").await;
-        p.wait_log(1).await;
-        ms(200).await;
-        if what == "play_liked" {
-            p.music(what, json!({"shuffle": false})).await;
-        } else {
-            assert_eq!(p.call("command", json!(what)).await["handled"], true, "{what}");
-        }
-        dialog(&mut p, "ended").await;
-        assert_eq!(p.wait_log(1 + sent.len()).await[1..], sent, "{what}");
-        ms(400).await;
-        assert_eq!(p.log().len(), 1 + sent.len(), "{what}: {:?}", p.log());
-        p.finish().await;
-    }
+async fn events_come_back_after_soloist_restarts() {
+    let mut p = harness::start("reconnect", None).await;
+    p.playing();
+    p.event("playing");
+    p.listen(300).await;
+    p.hang_up();
+    p.event("playing");
+    p.listen(3000).await;
+    assert_eq!(p.told.len(), 2, "{:?}", p.told);
+    p.finish().await;
+}
+
+/// «Стоп» от ядра: запоздалое «играет» не возвращает Spotify.
+#[tokio::test(flavor = "current_thread")]
+async fn late_playing_event_after_stop_is_not_told() {
+    let mut p = harness::start("toldstop", None).await;
+    p.playing();
+    p.music("stop", json!(null)).await;
+    p.event("playing");
+    p.listen(500).await;
+    assert!(p.told.is_empty(), "{:?}", p.told);
+    p.finish().await;
+}
+
+/// Ядро шлёт запросы параллельно: «пауза» не обгоняет запуск, а состояние его не ждёт.
+#[tokio::test(flavor = "current_thread")]
+async fn pause_waits_for_the_start_and_state_does_not() {
+    let mut p = harness::start("orders", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    let control = p.solo.join("scripts/control.sh");
+    let slow = format!("sleep 1\n{}", std::fs::read_to_string(&control).unwrap());
+    std::fs::write(&control, slow).unwrap();
+    let play = p.send("music", json!({"op":"play_liked","args":{"shuffle":false}})).await;
+    ms(100).await;
+    let pause = p.send("music", json!({"op":"pause","args":null})).await;
+    let asked = std::time::Instant::now();
+    assert_eq!(p.call("music", json!({"op":"state","args":null})).await["state"]["active"], true);
+    assert!(asked.elapsed() < Duration::from_millis(600), "state ждал запуск: {:?}", asked.elapsed());
+    p.reply(play).await;
+    p.reply(pause).await;
+    let log = p.wait_log(3).await;
+    assert_eq!(log, ["shuffle off", format!("play {LIKED}").as_str(), "pause"]);
+    p.finish().await;
 }
 
 /// Ядро следит за Spotify и ставит паузу само: второй не нужно.
@@ -847,10 +967,12 @@ async fn logged_out_names_the_device_from_settings() {
 fn settings_json_is_valid_manifest() {
     let m: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
     for (k, v) in [("id", "spotify"), ("name", "Spotify"), ("kind", "rust"), ("arch", "arm64"), ("category", "media"),
-        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.11.0"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
+        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.11.3"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
         assert_eq!(m[k], v, "{k}");
     }
-    assert_eq!(m["api"], 1);
+    assert_eq!(m["api"], 2);
+    // Право нужно, чтобы сообщать ядру «играет Spotify»; сам звук через ядро не идёт.
+    assert_eq!(m["permissions"], json!(["music.pcm"]));
     assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools", "events"]));
     // Настраивать нечего: вход и ключи — в мастере, который открывает кнопка карточки.
     assert_eq!(m["settings"], json!([]));

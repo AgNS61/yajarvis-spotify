@@ -13,7 +13,7 @@ name = "spotify-plugin"
 path = "src/main.rs"
 
 [dependencies]
-jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", tag = "v0.10.18", features = ["process"] }
+jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", tag = "v0.11.8", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
@@ -23,7 +23,7 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 sha2 = "0.10"
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["rt", "macros", "io-util", "process", "time", "net"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "io-util", "process", "time", "net", "sync"] }
 
 [profile.release]
 opt-level = "z"

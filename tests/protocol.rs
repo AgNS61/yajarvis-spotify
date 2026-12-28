@@ -213,7 +213,7 @@ mod harness {
         let mut stdout = child.stdout.take().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut settings = json!({"soloist_dir": sdir, "login_page": false, "liked_uri": "spotify:user:fake:collection",
-            "soloist_ws": listener.local_addr().unwrap().to_string(), "asound_dir": root.join("asound").display().to_string()});
+            "soloist_ws": listener.local_addr().unwrap().to_string(), "root_dir": root.join("sys").display().to_string()});
         for (k, v) in extra.as_object().unwrap() {
             settings[k] = v.clone();
         }
@@ -284,9 +284,18 @@ mod harness {
         }
         /// Состояние динамика, как его пишет ядро Linux: `closed`, `state: RUNNING`, `state: PREPARED`.
         pub fn speaker(&self, state: &str) {
-            let dir = self.root.join("asound/card0/pcm0p/sub0");
+            let dir = self.root.join("sys/proc/asound/card0/pcm0p/sub0");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("status"), format!("{state}\n")).unwrap();
+        }
+        /// Мост Soloist отмечает, что Алису позвали и она слушает или отвечает.
+        pub fn alice(&self, active: bool) {
+            let mut shm = 0x5344_554b_u32.to_le_bytes().to_vec();
+            shm.extend(u32::from(active).to_le_bytes());
+            shm.extend(i64::MAX.to_le_bytes());
+            shm.resize(64, 0);
+            std::fs::create_dir_all(self.root.join("sys/tmp")).unwrap();
+            std::fs::write(self.root.join("sys/tmp/soloist_duck"), shm).unwrap();
         }
         /// Soloist перезапускают.
         pub fn hang_up(&self) {
@@ -599,6 +608,34 @@ async fn silent_music_is_restarted() {
     assert!(p.log().is_empty(), "Soloist может ещё открывать динамик: {:?}", p.log());
     p.polls_while_asked(9000).await;
     assert_eq!(p.log(), ["pause", "play", "pause", "play"]);
+    p.finish().await;
+}
+
+/// Журнал 28.12, 17:03: «Алиса, дальше» переключали и мост Soloist, и Джарвис, который услышал то же слово.
+#[tokio::test(flavor = "current_thread")]
+async fn next_for_alice_is_left_to_her() {
+    let mut p = harness::start("alicenext", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.alice(true);
+    let asked = std::time::Instant::now();
+    p.music("next", json!(null)).await;
+    assert!(asked.elapsed() < Duration::from_millis(500), "ядро ждать не должно: {:?}", asked.elapsed());
+    ms(600).await;
+    p.alice(false);
+    let now = std::fs::read_to_string(p.solo.join("now.json")).unwrap();
+    std::fs::write(p.solo.join("now.json"), now.replacen("5cEsFmTLxsQfKm9OOMws28", "4iRg9tHDgmRPvv56IC46Pl", 1)).unwrap();
+    ms(3200).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    // Не позвали — переключаем сразу, позвали, но она не переключила — всё равно переключаем.
+    p.music("next", json!(null)).await;
+    ms(400).await;
+    assert_eq!(p.log(), ["next"]);
+    p.alice(true);
+    p.music("next", json!(null)).await;
+    ms(1500).await;
+    assert_eq!(p.log(), ["next"]);
+    assert_eq!(p.wait_log(2).await, ["next", "next"]);
     p.finish().await;
 }
 

@@ -7,7 +7,7 @@ use crate::login::{self, Login, OnChange, Player};
 use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::pick::Kind;
 use crate::soloist::{Op, Reach, Soloist, SpotState, WS_ADDR};
-use crate::speaker::{ASOUND, Speaker};
+use crate::speaker::Speaker;
 use crate::start::run_start;
 use crate::web;
 use jarvis_plugin_sdk::process::HostLink;
@@ -90,6 +90,8 @@ const RESTART_EVERY: Duration = Duration::from_secs(5);
 const STUCK_AFTER: Duration = Duration::from_millis(1500);
 /// Столько трек должен идти без звука, чтобы перезапустить звук: обычно динамик открывается за полсекунды.
 const SILENT_FOR: Duration = Duration::from_secs(2);
+/// Сколько ждать, что трек переключит Алиса: мост Soloist успевает за 0,6–1,6 с.
+const ALICE_SKIPS_IN: Duration = Duration::from_secs(3);
 /// Сколько раз подряд перезапускать звук. Не помогло — он, может быть, идёт мимо динамика колонки.
 const REVIVALS: u8 = 2;
 const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
@@ -798,6 +800,31 @@ impl Shared {
     /// Следующий или предыдущий трек. С паузы — ещё и включить: ядро 0.11 ставит паузу само, пока
     /// слушает «следующий», а после смены трека музыку уже не возвращает.
     async fn skip(&self, op: Op) -> Result<(), String> {
+        if !self.speaker.alice_is_busy() {
+            return self.skip_now(op).await;
+        }
+        // «Алиса, дальше»: Джарвис услышал то же слово, но переключит мост Soloist. Вдвоём пропустили бы два трека.
+        let seen = self.seen_fresh().await;
+        if let Some(e) = seen.err {
+            return Err(e);
+        }
+        let (me, was) = (self.clone(), seen.sp.map(|sp| sp.uri));
+        tokio::spawn(async move {
+            let asked = Instant::now();
+            while asked.elapsed() < ALICE_SKIPS_IN {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if me.ctx.soloist.now().await.is_some_and(|sp| Some(sp.uri) != was) {
+                    return me.refresh().await;
+                }
+            }
+            if let Err(e) = me.skip_now(op).await {
+                eprintln!("spotify-плагин: переключение: {e}");
+            }
+        });
+        Ok(())
+    }
+
+    async fn skip_now(&self, op: Op) -> Result<(), String> {
         let sp = self.seen_fresh().await.sp;
         let paused = sp.as_ref().is_some_and(|sp| sp.status == "paused")
             || (self.flags.lock().unwrap().paused && !sp.is_some_and(|sp| sp.elsewhere));
@@ -1376,7 +1403,7 @@ impl SpotifyPlugin {
         let pausing = Arc::new(Mutex::new(None));
         // Другой адрес и другая папка бывают только в тестах.
         let addr = settings.get("soloist_ws").and_then(Value::as_str).unwrap_or(WS_ADDR).to_string();
-        let speaker = Arc::new(Speaker::new(settings.get("asound_dir").and_then(Value::as_str).unwrap_or(ASOUND)));
+        let speaker = Arc::new(Speaker::new(settings.get("root_dir").and_then(Value::as_str).unwrap_or("")));
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
             flags: Arc::new(Mutex::new(Flags::default())),

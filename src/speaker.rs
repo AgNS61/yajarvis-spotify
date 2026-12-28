@@ -1,25 +1,40 @@
-//! Динамик колонки по `/proc/asound`. Он общий, и Soloist зависает без звука, если открывает его в тот миг,
-//! когда его закрывает чужой звук: ответ Алисы, голос Джарвиса.
+//! Чем занята колонка помимо Soloist.
+//!
+//! Динамик виден в `/proc/asound`. Он общий, и Soloist зависает без звука, если открывает его в тот миг,
+//! когда его закрывает чужой звук: ответ Алисы, голос Джарвиса. Про Алису рассказывает мост Soloist.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const ASOUND: &str = "/proc/asound";
-/// Пока этот файл есть, Soloist уступает динамик Алисе и молчит нарочно.
-const YIELD: &str = "/tmp/soloist.yield";
 /// Столько динамик должен быть свободен, прежде чем его открывать.
 const FREE_FOR: Duration = Duration::from_millis(300);
 /// Дольше не ждём: чужой звук может быть долгим, а вместе с ним Soloist играет нормально.
 const FREE_WAIT: Duration = Duration::from_millis(1200);
 
+/// Начало `/tmp/soloist_duck` (`duck_shm.h` пакета): метка, позвали ли Алису и до какого времени этому верить.
+const DUCK_MAGIC: u32 = 0x5344_554b;
+
 pub struct Speaker {
     asound: PathBuf,
+    /// Пока этот файл есть, Soloist уступает динамик Алисе и молчит нарочно.
     yielded: PathBuf,
+    duck: PathBuf,
 }
 
 impl Speaker {
-    pub fn new(asound: &str) -> Speaker {
-        Speaker { asound: asound.into(), yielded: YIELD.into() }
+    /// `root` пуст везде, кроме тестов.
+    pub fn new(root: &str) -> Speaker {
+        let at = |path: &str| PathBuf::from(format!("{root}{path}"));
+        Speaker { asound: at("/proc/asound"), yielded: at("/tmp/soloist.yield"), duck: at("/tmp/soloist_duck") }
+    }
+
+    /// Алису позвали, и она слушает, думает или отвечает. Её команды выполняет мост Soloist.
+    pub fn alice_is_busy(&self) -> bool {
+        let Ok(shm) = std::fs::read(&self.duck) else { return false };
+        let Some((magic, rest)) = shm.split_first_chunk::<4>() else { return false };
+        let Some((active, rest)) = rest.split_first_chunk::<4>() else { return false };
+        let Some((until, _)) = rest.split_first_chunk::<8>() else { return false };
+        u32::from_le_bytes(*magic) == DUCK_MAGIC && u32::from_le_bytes(*active) != 0 && uptime_ms() < i64::from_le_bytes(*until)
     }
 
     /// Первые строки `card*/pcm*p/sub0/status`: `closed`, `state: RUNNING`, `state: PREPARED`…
@@ -59,6 +74,15 @@ impl Speaker {
     }
 }
 
+fn uptime_ms() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: обычный системный вызов, пишет только в `ts`.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    #[allow(clippy::unnecessary_cast)] // ширина полей зависит от платформы
+    let ms = ts.tv_sec as i64 * 1000 + ts.tv_nsec as i64 / 1_000_000;
+    ms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,10 +91,10 @@ mod tests {
     fn silence_is_read_from_all_outputs() {
         let root = std::env::temp_dir().join(format!("spotify-speaker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let speaker = Speaker { asound: root.join("asound"), yielded: root.join("yield") };
+        let speaker = Speaker::new(root.to_str().unwrap());
         assert!(!speaker.is_silent(), "динамика не видно — судить не о чем");
         let set = |pcm: &str, state: &str| {
-            let dir = root.join("asound/card0").join(pcm).join("sub0");
+            let dir = root.join("proc/asound/card0").join(pcm).join("sub0");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("status"), format!("{state}\nowner_pid: 1\n")).unwrap();
         };
@@ -78,11 +102,32 @@ mod tests {
         set("pcm0p", "state: PREPARED");
         set("pcm1p", "closed");
         assert!(speaker.is_silent());
-        std::fs::write(root.join("yield"), "").unwrap();
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        std::fs::write(root.join("tmp/soloist.yield"), "").unwrap();
         assert!(!speaker.is_silent(), "говорит Алиса");
-        std::fs::remove_file(root.join("yield")).unwrap();
+        std::fs::remove_file(root.join("tmp/soloist.yield")).unwrap();
         set("pcm1p", "state: RUNNING");
         assert!(!speaker.is_silent());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn alice_is_busy_only_while_the_bridge_says_so() {
+        let root = std::env::temp_dir().join(format!("spotify-alice-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        let speaker = Speaker::new(root.to_str().unwrap());
+        assert!(!speaker.alice_is_busy(), "моста нет");
+        let busy = |magic: u32, active: u32, until: i64| {
+            let shm = [&magic.to_le_bytes()[..], &active.to_le_bytes(), &until.to_le_bytes(), &[0; 48]].concat();
+            std::fs::write(root.join("tmp/soloist_duck"), shm).unwrap();
+            speaker.alice_is_busy()
+        };
+        assert!(busy(DUCK_MAGIC, 1, uptime_ms() + 60_000));
+        assert!(!busy(DUCK_MAGIC, 0, uptime_ms() + 60_000));
+        assert!(!busy(DUCK_MAGIC, 1, uptime_ms() - 1), "мост завис и отметку не снял");
+        assert!(!busy(7, 1, uptime_ms() + 60_000), "чужой файл");
+        std::fs::write(root.join("tmp/soloist_duck"), "KUDS").unwrap();
+        assert!(!speaker.alice_is_busy());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

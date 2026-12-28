@@ -340,17 +340,17 @@ pub async fn search(keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>
 }
 
 pub async fn search_at(base: &Base, keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>, String> {
-    let v = app_get(keys, base, search_url(&base.api, query, kind)).await?;
-    let found = pick(query, kind, &v);
-    // «Группа Алиса» в общем поиске не нашлась: ищем исполнителя, без слова «группа».
+    let general = app_get(keys, base, search_url(&base.api, query, kind)).await?;
+    let found = pick(query, kind, &general);
+    // «Группа Алиса» в общем поиске не нашлась: ищем по имени, без слова «группа».
     let Some(name) = artist_name(query).filter(|_| kind == Kind::Any && found.is_none()) else { return Ok(found) };
-    for kind in [Kind::Artist, Kind::Any] {
+    for (kind, loose) in [(Kind::Any, false), (Kind::Artist, true)] {
         let v = app_get(keys, base, search_url(&base.api, &name, kind)).await?;
-        if let Some(p) = pick(&name, kind, &v) {
+        if let Some(p) = crate::pick::band(&name, &v, loose) {
             return Ok(Some(p));
         }
     }
-    Ok(None)
+    Ok(crate::pick::song_called(query, &general, false))
 }
 
 /// Запрос с пользовательским токеном и одним повтором на 401.

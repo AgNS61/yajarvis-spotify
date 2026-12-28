@@ -599,7 +599,7 @@ pub fn render(v: &View) -> String {
     let csrf = format!("<input type=hidden name=csrf value=\"{}\">", e(&v.csrf));
     let step = v.step.unwrap_or_else(|| next_step(v));
     let running = matches!(v.stage, Stage::Running(_));
-    let starting = matches!(v.stage, Stage::Done | Stage::Updated(_)) && v.player == Player::Missing;
+    let starting = matches!(v.stage, Stage::Done | Stage::Updated { .. }) && v.player == Player::Missing;
     // На вкладке с ходом работы полей нет: обновление не сбросит то, что человек печатает.
     let progress = (running && matches!(step, Step::Soloist | Step::Manage)) || (starting && step == Step::Soloist);
     let logged = matches!(v.logged, Some(Who::Known(_) | Who::Unknown));
@@ -638,7 +638,7 @@ pub fn render(v: &View) -> String {
         _ if progress => {
             let what = match &v.stage {
                 Stage::Running(what) => what.clone(),
-                Stage::Updated(to) => format!("Soloist обновлён до {to}, запускается"),
+                Stage::Updated { to, .. } => format!("Soloist обновлён до {to}, запускается"),
                 _ => "Soloist установлен, запускается".into(),
             };
             o.push_str(&format!("<h2>Подождите немного</h2><p class=now role=status>{}…</p><p class=lead>Страница обновляется сама. Не выключайте колонку.</p>", e(&what)));
@@ -665,7 +665,10 @@ fn failed(o: &mut String, stage: &Stage) {
 fn update_form(o: &mut String, v: &View, csrf: &str, button: &str) {
     let have = v.version.as_deref().map(html_escape);
     match (&v.stage, &have) {
-        (Stage::Updated(to), _) => o.push_str(&format!("<div class=msg role=status>Soloist обновлён до {}.</div>", html_escape(to))),
+        (Stage::Updated { to, same_player }, _) => {
+            let note = if *same_player { ", но сам плеер в нём прежний: срок его работы не изменился" } else { "" };
+            o.push_str(&format!("<div class=msg role=status>Soloist обновлён до {}{note}.</div>", html_escape(to)));
+        }
         (Stage::Newest, Some(have)) => o.push_str(&format!("<div class=msg role=status>Новее {have} пока нет.</div>")),
         (Stage::Newest, None) => o.push_str("<div class=msg role=status>Новой версии пока нет.</div>"),
         _ => {}

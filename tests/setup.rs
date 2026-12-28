@@ -213,13 +213,33 @@ async fn update_uses_the_command_of_soloist_and_keeps_its_settings() {
     assert_eq!(s.stage(), Stage::Idle);
     let r = ask(&l, "POST", "/update", l.csrf()).await;
     assert!(r.starts_with("HTTP/1.1 303") && r.contains("Location: /?step=soloist\r\n"), "{r}");
-    assert_eq!(finish(&s).await, Stage::Updated("v1.7.0".into()));
+    assert_eq!(finish(&s).await, Stage::Updated { to: "v1.7.0".into(), same_player: false });
     assert_eq!(std::fs::read_to_string(dir.join("args")).unwrap(), "update\n");
     assert!(std::fs::read_to_string(dir.join("solo/start.sh")).unwrap().contains(KEY), "ключ не тронут");
     // Пока новый Soloist запускается, страница ждёт, а не предлагает поставить его заново.
     l.set_player(login::Player::Missing);
     let page = ask(&l, "GET", "/?step=soloist", "").await;
     assert!(page.contains("обновлён до v1.7.0") && page.contains("http-equiv=refresh") && !page.contains("Установить Soloist"), "{page}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn update_says_when_the_new_package_carries_the_same_player() {
+    let same = "но сам плеер в нём прежний";
+    let (l, s, dir) = installed("sameplayer", "echo v1.6.3 > @DIR@/solo/version\n").await;
+    std::fs::write(dir.join("solo/bin/soloist"), "october").unwrap();
+    l.set_player(login::Player::Ready);
+    ask(&l, "POST", "/update", l.csrf()).await;
+    finish(&s).await;
+    let page = ask(&l, "GET", "/?step=soloist", "").await;
+    assert!(page.contains("обновлён до v1.6.3") && page.contains(same), "{page}");
+
+    let (l, s, dir) = installed("newplayer", "echo v1.7.0 > @DIR@/solo/version\necho january > @DIR@/solo/bin/soloist\n").await;
+    std::fs::write(dir.join("solo/bin/soloist"), "october").unwrap();
+    l.set_player(login::Player::Ready);
+    ask(&l, "POST", "/update", l.csrf()).await;
+    finish(&s).await;
+    let page = ask(&l, "GET", "/?step=soloist", "").await;
+    assert!(page.contains("обновлён до v1.7.0") && !page.contains(same), "{page}");
 }
 
 #[tokio::test(flavor = "current_thread")]

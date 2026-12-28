@@ -59,6 +59,8 @@ pub fn parse(params: &Value) -> Req {
     let op = params.get("op").and_then(Value::as_str).unwrap_or("");
     let a = params.get("args").unwrap_or(&Value::Null);
     match op {
+        // Просят просто музыку: ядро оставляет выбор плагину.
+        "play" if b(a, "autoplay", false) => Req::PlayLiked { shuffle: true },
         "play" => Req::Play { query: s(a, "query") },
         "play_id" => Req::PlayId { id: s(a, "id"), title: s(a, "title") },
         "play_liked" | "play_playlist" | "play_album" if b(a, "queue", false) => Req::QueueList,
@@ -357,6 +359,9 @@ mod tests {
     fn parses_ops() {
         assert_eq!(parse(&json!({"op":"play","args":{"query":" кино "}})), Req::Play { query: "кино".into() });
         assert_eq!(parse(&json!({"op":"play_liked","args":{"shuffle":true,"queue":false}})), Req::PlayLiked { shuffle: true });
+        // «Включи музыку» без названия: выбирает плагин, а не поиск по слову «Музыка».
+        assert_eq!(parse(&json!({"op":"play","args":{"query":"Музыка","autoplay":true}})), Req::PlayLiked { shuffle: true });
+        assert_eq!(parse(&json!({"op":"play","args":{"query":"Музыка","autoplay":false}})), Req::Play { query: "Музыка".into() });
         assert_eq!(
             parse(&json!({"op":"play_playlist","args":{"query":"рок","shuffle":false}})),
             Req::PlayPlaylist { id: "".into(), query: "рок".into(), shuffle: false }

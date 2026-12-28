@@ -30,8 +30,8 @@ pub enum Stage {
     Failed(String, String),
     Done,
     Removed,
-    /// Обновлён до этой версии.
-    Updated(String),
+    /// Обновлён до этой версии. `same_player` — в новом пакете лежит прежний плеер, и срок у него прежний.
+    Updated { to: String, same_player: bool },
     /// Новее установленной версии нет.
     Newest,
 }
@@ -192,7 +192,7 @@ impl Setup {
             // «Установлен, запускается» — ненадолго: потом страница верит только самому Soloist.
             tokio::time::sleep(me.env.settle).await;
             let mut s = me.stage.lock().unwrap();
-            if matches!(*s, Stage::Done | Stage::Removed | Stage::Updated(_) | Stage::Newest) {
+            if matches!(*s, Stage::Done | Stage::Removed | Stage::Updated { .. } | Stage::Newest) {
                 *s = Stage::Idle;
             }
         });
@@ -287,11 +287,12 @@ impl Setup {
             return Err(plain("на колонке мало места: для обновления нужно 30 МБ. Удалите ненужные плагины и попробуйте снова"));
         }
         let before = version(dir);
+        let player = player_print(dir);
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(dir.join(UPDATER)).arg("update");
         self.execute(cmd, "", UPDATE_TIMEOUT).await?;
         Ok(match version(dir) {
-            Some(now) if before.as_ref() != Some(&now) => Stage::Updated(now),
+            Some(now) if before.as_ref() != Some(&now) => Stage::Updated { to: now, same_player: player.is_some() && player == player_print(dir) },
             _ => Stage::Newest,
         })
     }
@@ -346,6 +347,21 @@ impl Setup {
                 let _ = child.kill().await;
                 Err((format!("колонка не закончила за {} минут", limit.as_secs() / 60), text))
             }
+        }
+    }
+}
+
+/// Отпечаток файла плеера: по нему видно, сменился ли он вместе с пакетом.
+fn player_print(dir: &Path) -> Option<u64> {
+    use std::hash::Hasher;
+    use std::io::Read;
+    let mut file = std::fs::File::open(dir.join("bin/soloist")).ok()?;
+    let mut print = std::collections::hash_map::DefaultHasher::new();
+    let mut part = vec![0; 64 << 10];
+    loop {
+        match file.read(&mut part).ok()? {
+            0 => return Some(print.finish()),
+            n => print.write(&part[..n]),
         }
     }
 }

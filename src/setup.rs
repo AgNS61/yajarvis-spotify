@@ -136,17 +136,21 @@ enum Job {
     /// Папка Soloist.
     Update(PathBuf),
     Mend(PathBuf),
+    /// Запустить заново: прокси плеер узнаёт только при запуске.
+    Reroute(PathBuf),
 }
 
 #[derive(Clone)]
 pub struct Setup {
     env: Env,
     stage: Arc<Mutex<Stage>>,
+    /// Прокси для Soloist, когда он ходит через VPN.
+    via: Arc<Mutex<Option<String>>>,
 }
 
 impl Setup {
     pub fn new(env: Env) -> Setup {
-        Setup { env, stage: Arc::new(Mutex::new(Stage::Idle)) }
+        Setup { env, stage: Arc::new(Mutex::new(Stage::Idle)), via: Arc::default() }
     }
 
     pub fn stage(&self) -> Stage {
@@ -187,6 +191,17 @@ impl Setup {
         }
     }
 
+    pub fn via(&self, proxy: Option<String>) {
+        *self.via.lock().unwrap() = proxy;
+    }
+
+    /// Перезапускает Soloist его же `start.sh`, теперь с прокси.
+    pub fn reroute(&self, dir: &Path) {
+        if dir.join("start.sh").is_file() {
+            self.spawn(Job::Reroute(dir.to_path_buf()));
+        }
+    }
+
     pub fn expiry(&self) -> Expiry {
         let mut head = Vec::new();
         // Срок Soloist проверяет при запуске, это начало журнала.
@@ -217,6 +232,7 @@ impl Setup {
                 Job::Remove(script) => ("удалён", me.uninstall(script).await.map(|()| Stage::Removed)),
                 Job::Update(dir) => ("обновлён", me.upgrade(dir).await),
                 Job::Mend(dir) => ("запущен", me.repair(dir).await.map(|()| Stage::Done)),
+                Job::Reroute(dir) => ("перезапущен через VPN Джарвиса", me.restart(dir).await.map(|()| Stage::Idle)),
             };
             let _ = std::fs::remove_dir_all(&me.env.work);
             let stage = match result {
@@ -233,7 +249,7 @@ impl Setup {
                     // Установщик ключ не печатает, но на страницу и в журнал он не должен попасть никогда.
                     Stage::Failed(why, match &job {
                         Job::Install(order) | Job::Rekey(order, _) => log.replace(&order.key, "…"),
-                        Job::Remove(_) | Job::Update(_) | Job::Mend(_) => log,
+                        Job::Remove(_) | Job::Update(_) | Job::Mend(_) | Job::Reroute(_) => log,
                     })
                 }
             };
@@ -266,7 +282,7 @@ impl Setup {
         self.say("Распаковываю");
         let package = work.join(PACKAGE);
         // busybox tar на колонке собран без gzip: распаковываем отдельной программой.
-        let ok = tokio::process::Command::new("sh")
+        let ok = tokio::process::Command::new("/bin/sh")
             .args(["-c", "gunzip -c \"$1\" | tar xf - -C \"$2\"", "sh"])
             .arg(&package)
             .arg(&work)
@@ -324,7 +340,7 @@ impl Setup {
         // Скрипт удаляет и собственную папку, а sh дочитывает файл по ходу дела: запускаем копию.
         let copy = self.env.work.join("uninstall.sh");
         std::fs::copy(script, &copy).map_err(|_| plain("не нашёл скрипт удаления"))?;
-        let mut cmd = tokio::process::Command::new("sh");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg(&copy);
         self.execute(cmd, "").await?;
         if script.exists() { Err(plain("файлы Soloist остались на колонке")) } else { Ok(()) }
@@ -365,7 +381,7 @@ impl Setup {
         let (me, work) = (self.clone(), self.env.work.clone());
         tokio::task::spawn_blocking(move || me.download(&work)).await.map_err(|_| "внутренняя ошибка".to_string()).and_then(|r| r).map_err(|why| (why, String::new()))?;
         self.say("Заменяю файлы Soloist");
-        let mut cmd = tokio::process::Command::new("sh");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", REPLACE, "sh"]).arg(dir).arg(self.env.work.join(PACKAGE)).arg(to);
         self.execute(cmd, "").await
     }
@@ -378,7 +394,7 @@ impl Setup {
     }
 
     async fn script(&self, path: &Path) -> Result<(), (String, String)> {
-        let mut cmd = tokio::process::Command::new("sh");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg(path);
         self.execute(cmd, "").await
     }
@@ -391,9 +407,15 @@ impl Setup {
         let new = with_key(&old, &order.key).ok_or_else(|| plain("не нашёл ключ в настройках Soloist"))?;
         let new = mended(&new).unwrap_or(new);
         replace_script(script, &new).map_err(|_| plain("не удалось записать настройки Soloist"))?;
-        let mut cmd = tokio::process::Command::new("sh");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg(script);
         self.execute(cmd, "").await
+    }
+
+    async fn restart(&self, dir: &Path) -> Result<(), (String, String)> {
+        self.say("Перевожу Soloist на VPN Джарвиса");
+        std::fs::create_dir_all(&self.env.work).map_err(|_| ("не удалось создать временную папку".to_string(), String::new()))?;
+        self.script(&dir.join("start.sh")).await
     }
 
     async fn repair(&self, dir: &Path) -> Result<(), (String, String)> {
@@ -411,7 +433,7 @@ impl Setup {
             Some((id, secret)) => format!("{id}\n{secret}\n\n"),
             None => "\n\n".to_string(),
         };
-        let mut cmd = tokio::process::Command::new("sh");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg(script).args(["--linear", "--", &order.key, &order.name]).current_dir(script.parent().unwrap_or(Path::new("/")));
         self.execute(cmd, &answers).await
     }
@@ -421,6 +443,9 @@ impl Setup {
         let out = std::fs::File::create(&log).map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
         let err = out.try_clone().map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
         // Вывод — в файл, а не в канал: Soloist остаётся работать и держал бы канал открытым.
+        if let Some(proxy) = self.via.lock().unwrap().as_ref() {
+            cmd.env("ALL_PROXY", proxy);
+        }
         let mut child = cmd
             .env("PATH", PATH)
             .env("HOME", "/root")

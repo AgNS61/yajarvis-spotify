@@ -22,13 +22,19 @@ async fn init_then_command_then_shutdown() {
     assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 2);
 
     write_frame(&mut stdin, &json!({"id":2,"method":"command","params":"привет"})).await.unwrap();
-    assert_eq!(read_frame(&mut stdout).await.unwrap(), json!({"id":2,"result":null}));
+    let mut reply = read_frame(&mut stdout).await.unwrap();
+    while reply["method"].is_string() {
+        reply = read_frame(&mut stdout).await.unwrap();
+    }
+    assert_eq!(reply, json!({"id":2,"result":null}));
 
     write_frame(&mut stdin, &json!({"id":3,"method":"shutdown","params":null})).await.unwrap();
     let status = child.wait().await.unwrap();
     assert!(status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod vpn;
 
 mod harness {
     use super::*;
@@ -49,6 +55,8 @@ mod harness {
         ids: u64,
         /// Что плагин сам сообщил ядру: метод и параметры.
         pub told: Vec<(String, Value)>,
+        /// Что ядро отвечает на `network`: дорога в интернет. Ядро старше 0.11.8 такого вызова не знает.
+        pub route: Value,
         replies: std::collections::HashMap<u64, Value>,
         /// События Soloist; `None` рвёт соединение.
         events: tokio::sync::mpsc::UnboundedSender<Option<String>>,
@@ -220,9 +228,13 @@ mod harness {
         write_frame(&mut stdin, &json!({"id":0,"method":"init","params":{"api":2,"info":{},"settings":settings}})).await.unwrap();
         let (events, rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(soloist_ws(listener, rx, solo.clone()));
-        let reply = read_frame(&mut stdout).await.unwrap();
+        let mut reply = read_frame(&mut stdout).await.unwrap();
+        while reply["method"].is_string() {
+            write_frame(&mut stdin, &json!({"id":reply["id"],"result":null})).await.unwrap();
+            reply = read_frame(&mut stdout).await.unwrap();
+        }
         let tools = reply["result"]["tools"].clone();
-        Plug { root, solo, child, stdin, stdout, tools, talking: false, level: None, ids: 0, told: vec![], replies: Default::default(), events }
+        Plug { root, solo, child, stdin, stdout, tools, talking: false, level: None, ids: 0, told: vec![], route: json!(null), replies: Default::default(), events }
     }
 
     impl Plug {
@@ -248,7 +260,9 @@ mod harness {
         async fn frame(&mut self) {
             let mut f = read_frame(&mut self.stdout).await.unwrap();
             let id = f["id"].as_u64().unwrap();
-            if let Some(method) = f["method"].as_str().map(String::from) {
+            if f["method"] == "network" {
+                write_frame(&mut self.stdin, &json!({"id":id,"result":self.route})).await.unwrap();
+            } else if let Some(method) = f["method"].as_str().map(String::from) {
                 self.told.push((method, f["params"].take()));
                 write_frame(&mut self.stdin, &json!({"id":id,"result":null})).await.unwrap();
             } else {
@@ -296,6 +310,24 @@ mod harness {
             shm.resize(64, 0);
             std::fs::create_dir_all(self.root.join("sys/tmp")).unwrap();
             std::fs::write(self.root.join("sys/tmp/soloist_duck"), shm).unwrap();
+        }
+        /// Soloist запущен при загрузке колонки, без прокси. `start.sh` запускает его заново с тем окружением, какое дали.
+        pub fn boot_soloist(&self, start: &str) {
+            let (solo, proc) = (self.solo.display(), self.root.join("sys/proc"));
+            std::fs::create_dir_all(proc.join("4000")).unwrap();
+            std::fs::create_dir_all(self.solo.join("data")).unwrap();
+            std::fs::write(proc.join("4000/environ"), "PATH=/bin\0HOME=/root\0").unwrap();
+            std::fs::write(self.solo.join("data/soloist.pid"), "4000\n").unwrap();
+            let proc = proc.display();
+            let script = format!(
+                "{start}\necho \"$ALL_PROXY\" >> '{solo}/starts'\npid=$((4000 + $(wc -l < '{solo}/starts')))\nmkdir -p '{proc}'/$pid\n\
+                 printf 'PATH=/bin\\0ALL_PROXY=%s\\0' \"$ALL_PROXY\" > '{proc}'/$pid/environ\necho $pid > '{solo}/data/soloist.pid'\n"
+            );
+            std::fs::write(self.solo.join("start.sh"), script).unwrap();
+        }
+        /// С каким `ALL_PROXY` плагин запускал Soloist.
+        pub fn starts(&self) -> Vec<String> {
+            std::fs::read_to_string(self.solo.join("starts")).unwrap_or_default().lines().map(String::from).collect()
         }
         /// Soloist перезапускают.
         pub fn hang_up(&self) {
@@ -1407,7 +1439,7 @@ fn settings_json_is_valid_manifest() {
     }
     assert_eq!(m["api"], 2);
     // Право нужно, чтобы сообщать ядру «играет Spotify»; сам звук через ядро не идёт.
-    assert_eq!(m["permissions"], json!(["music.pcm", "dialog"]));
+    assert_eq!(m["permissions"], json!(["music.pcm", "dialog", "network"]));
     assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools", "events"]));
     // Настраивать нечего: вход и ключи — в мастере, который открывает кнопка карточки.
     assert_eq!(m["settings"], json!([]));
@@ -1634,6 +1666,14 @@ mod fake_spotify {
         }
         harness::start_env(tag, None, keys, &[("JARVIS_SPOTIFY_API", start(trouble))]).await
     }
+
+    /// Плагин со входом и адрес его Spotify.
+    pub async fn plug_at(tag: &str) -> (harness::Plug, String) {
+        let url = start(Trouble::default());
+        let keys = json!({"liked_uri": "", "client_id": "id", "client_secret": "secret", "refresh_token": "refresh"});
+        let p = harness::start_env(tag, None, keys, &[("JARVIS_SPOTIFY_API", url.clone())]).await;
+        (p, url.trim_start_matches("http://").to_string())
+    }
 }
 
 use fake_spotify::{MINE, ROAD, Trouble};
@@ -1825,4 +1865,57 @@ async fn trouble_with_the_login_is_said_in_words() {
         assert_eq!(p.music("like", json!({"on": true, "id": "spotify:track:T1"})).await["error"], said);
         p.finish().await;
     }
+}
+
+/// В настройках VPN включили «Spotify»: поиск, лайки и вход идут через него. VPN сломался — говорим об этом, а не идём в обход.
+#[tokio::test(flavor = "current_thread")]
+async fn requests_go_through_the_vpn() {
+    let (mut p, spotify) = fake_spotify::plug_at("vpn").await;
+    let vpn = vpn::Vpn::start(spotify.clone()).await;
+    let r = p.music("play", json!({"query": "мой плейлист дорога"})).await;
+    assert_eq!(r["value"]["ID"], ROAD, "{r}");
+    assert!(vpn.asked().is_empty());
+    p.route = vpn.route();
+    p.listen(2500).await;
+    let r = p.music("play", json!({"query": "группа крови"})).await;
+    assert_eq!(r["value"]["ID"], "spotify:track:blood", "{r}");
+    assert!(!vpn.asked().is_empty() && vpn.asked().iter().all(|a| *a == spotify), "{:?}", vpn.asked());
+    p.route = json!({"error": "плагин VPN запускается"});
+    p.listen(2500).await;
+    let r = p.music("play", json!({"query": "звезда по имени солнце"})).await;
+    assert_eq!(r["error"], "VPN Джарвиса не работает: плагин VPN запускается.", "{r}");
+    p.finish().await;
+}
+
+/// Звук Soloist качает сам, а прокси узнаёт только при запуске. Без VPN плагин его не трогает, а с VPN
+/// перезапускает один раз и не посреди музыки.
+#[tokio::test(flavor = "current_thread")]
+async fn soloist_goes_through_the_vpn() {
+    let mut p = harness::start("vpn-sound", None).await;
+    p.boot_soloist("");
+    p.playing();
+    p.listen(2500).await;
+    let vpn = vpn::Vpn::start("127.0.0.1:9".into()).await;
+    p.route = vpn.route();
+    p.listen(4500).await;
+    assert!(p.starts().is_empty(), "музыка играет");
+    p.now("{}", "paused", 1000);
+    p.listen(3000).await;
+    let starts = p.starts();
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].starts_with("socks5h://soloist:") && starts[0].contains("@127.0.0.1:"), "{starts:?}");
+    p.listen(3000).await;
+    assert_eq!(p.starts().len(), 1);
+    p.finish().await;
+}
+
+/// `start.sh` не передаёт окружение плееру: перезапускать его вечно бесполезно.
+#[tokio::test(flavor = "current_thread")]
+async fn deaf_start_script_is_not_repeated_forever() {
+    let mut p = harness::start("vpn-deaf", None).await;
+    p.boot_soloist("unset ALL_PROXY");
+    p.route = vpn::Vpn::start("127.0.0.1:9".into()).await.route();
+    p.listen(11_000).await;
+    assert_eq!(p.starts(), ["", ""]);
+    p.finish().await;
 }

@@ -142,7 +142,7 @@ pub fn clear_page(data_dir: &Path) {
 }
 
 /// Атомарная запись файла с правами 0600.
-fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {

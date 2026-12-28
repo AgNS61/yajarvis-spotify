@@ -275,7 +275,11 @@ pub fn origin_ok(host: &str, origin: Option<&str>, referer: Option<&str>) -> boo
 }
 
 fn csrf_ok(expected: &str, got: &str) -> bool {
-    let (a, b) = (expected.as_bytes(), got.as_bytes());
+    same(expected.as_bytes(), got.as_bytes())
+}
+
+/// Сравнение секретов за одинаковое время.
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && !a.is_empty() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
@@ -1197,6 +1201,25 @@ impl Login {
     /// Починить Soloist, который не может запуститься из-за своих же библиотек (см. `Setup::mend`).
     pub fn mend_soloist(&self) {
         self.setup.mend(&self.soloist_file(""));
+    }
+
+    /// С каким прокси Soloist запускать дальше: при установке, обновлении и перезапуске.
+    pub fn soloist_via(&self, proxy: Option<String>) {
+        self.setup.via(proxy);
+    }
+
+    /// Окружение запущенного Soloist. `None` — не запущен или прямо сейчас ставится и меняется.
+    pub fn soloist_env(&self, proc: &std::path::Path) -> Option<Vec<u8>> {
+        if matches!(self.setup.stage(), Stage::Running(_)) {
+            return None;
+        }
+        let pid = std::fs::read_to_string(self.soloist_file("data/soloist.pid")).ok()?;
+        std::fs::read(proc.join(pid.trim()).join("environ")).ok()
+    }
+
+    /// Запустить Soloist заново, чтобы он узнал прокси.
+    pub fn restart_soloist(&self) {
+        self.setup.reroute(&self.soloist_file(""));
     }
 
     pub fn with_setup(mut self, setup: Setup) -> Login {

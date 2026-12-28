@@ -5,7 +5,10 @@ use crate::keys::{self, Keys};
 use crate::library::{self, Api, LIKED_ID};
 use crate::login::{self, Login, OnChange, Player};
 use crate::music::{self, Control, Phrase, Req, View, Want};
+use crate::net::{self, Route};
 use crate::pick::Kind;
+use crate::relay::Relay;
+use crate::setup::{self, Setup};
 use crate::soloist::{Op, Reach, Soloist, SpotState, WS_ADDR};
 use crate::speaker::Speaker;
 use crate::start::run_start;
@@ -107,6 +110,11 @@ const QUEUE_LIST: &str = "Spotify не умеет ставить в очеред
 const UNKNOWN: &str = "Spotify: неизвестная команда.";
 /// Рабочий каталог плагина: здесь лежат `token.json` и `creds.json`.
 const DATA_DIR: &str = ".";
+/// Адрес местного прокси для Soloist (`relay.rs`).
+const PROXY_FILE: &str = "proxy.json";
+const GUIDE_EVERY: Duration = Duration::from_secs(3);
+/// Столько раз перезапускаем Soloist ради прокси, если его `start.sh` окружение не передаёт.
+const GUIDE_TRIES: u8 = 2;
 
 /// Короткая причина для «Spotify не ответил: …».
 fn short(e: &str) -> String {
@@ -118,6 +126,9 @@ fn short(e: &str) -> String {
 fn fail(e: &str) -> String {
     if web::is_refusal(e) {
         return format!("Spotify отказал: {e}.");
+    }
+    if e.starts_with(net::VPN_DOWN) {
+        return format!("{}.", short(e));
     }
     let fix = if web::needs_login(e) {
         "Войдите ещё раз"
@@ -458,6 +469,12 @@ impl Shared {
             }
         });
         Ok(plan)
+    }
+
+    /// Музыка не играет, не запускается и не ждёт конца разговора.
+    async fn quiet_now(&self) -> bool {
+        let sp = self.ctx.soloist.now().await;
+        !self.level.borrow().dialog && self.idle(sp.as_ref())
     }
 
     /// Команда Soloist в очередь: ответ ядру её не ждёт.
@@ -1304,6 +1321,37 @@ async fn watch_soloist(state: Arc<Mutex<Shared>>, addr: String, core: HostLink, 
     }
 }
 
+/// Ведёт Soloist той же дорогой, что и запросы плагина: звук он качает сам. Пока VPN для Spotify
+/// выключен, не трогает его вовсе, а включат — один раз перезапускает, когда музыка не играет.
+async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, proc: PathBuf) {
+    let file = PathBuf::from(DATA_DIR).join(PROXY_FILE);
+    let mut road = net::road();
+    let mut relay: Option<Relay> = None;
+    let mut tries = 0;
+    loop {
+        let vpn = matches!(*road.borrow_and_update(), Some(Route::Vpn { .. }));
+        let env = login.soloist_env(&proc);
+        let uses = |url: &str| env.as_ref().is_some_and(|e| e.split(|b| *b == 0).any(|v| v.strip_prefix(b"ALL_PROXY=") == Some(url.as_bytes())));
+        // VPN могли выключить, пока плагин обновляли, а Soloist ещё ходит через прокси.
+        if relay.is_none() && (vpn || crate::relay::saved(&file).is_some_and(|url| uses(&url))) {
+            relay = Relay::open(&file, net::road()).await.inspect_err(|e| eprintln!("spotify-плагин: прокси для Soloist не открылся: {e}")).ok();
+        }
+        if let Some(r) = &relay {
+            login.soloist_via(vpn.then(|| r.url.clone()));
+            if uses(&r.url) {
+                tries = 0;
+            } else if vpn && env.is_some() && tries < GUIDE_TRIES {
+                let sh = state.lock().unwrap().clone();
+                if sh.quiet_now().await {
+                    tries += 1;
+                    login.restart_soloist();
+                }
+            }
+        }
+        let _ = tokio::time::timeout(GUIDE_EVERY, road.changed()).await;
+    }
+}
+
 fn shuffled(on: bool) -> &'static str {
     if on { "Перемешал." } else { "Включил по порядку." }
 }
@@ -1416,7 +1464,8 @@ impl SpotifyPlugin {
         let pausing = Arc::new(Mutex::new(None));
         // Другой адрес и другая папка бывают только в тестах.
         let addr = settings.get("soloist_ws").and_then(Value::as_str).unwrap_or(WS_ADDR).to_string();
-        let speaker = Arc::new(Speaker::new(settings.get("root_dir").and_then(Value::as_str).unwrap_or("")));
+        let root = settings.get("root_dir").and_then(Value::as_str).unwrap_or("");
+        let speaker = Arc::new(Speaker::new(root));
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
             flags: Arc::new(Mutex::new(Flags::default())),
@@ -1433,8 +1482,13 @@ impl SpotifyPlugin {
         // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.
         let st = state.clone();
         let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
-        let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
+        let setup = Setup::new(setup::Env { work: format!("{root}/tmp/soloist-setup").into(), ..Default::default() });
+        let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change).with_setup(setup));
         let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core, login.clone())));
+        if let Some(core) = core.clone() {
+            tokio::spawn(net::follow(core));
+            tokio::spawn(guide_soloist(state.clone(), login.clone(), format!("{root}/proc").into()));
+        }
         let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch };
         p.apply(settings, true);
         p

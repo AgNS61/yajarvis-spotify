@@ -290,7 +290,7 @@ impl Soloist {
 
     async fn control(&self, args: &[&str]) -> Result<(), String> {
         let verb = args.first().copied().unwrap_or("");
-        let mut cmd = tokio::process::Command::new("sh");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg(self.control_sh()).args(args);
         without_rseq(&mut cmd);
         match self.run_full(cmd, CALL_TIMEOUT).await {

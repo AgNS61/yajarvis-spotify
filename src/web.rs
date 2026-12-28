@@ -2,6 +2,7 @@
 //! в `spawn_blocking`; чистые части (URL, разбор ответов) тестируются отдельно.
 
 use crate::keys::{self, Keys};
+use crate::net::{self, Route};
 use crate::pick::{Kind, Pick, artist_name, pick};
 use serde_json::Value;
 use std::path::Path;
@@ -133,7 +134,7 @@ const REFUSALS: [(&str, &str, &str); 4] = [
     (
         "unavailable in this country",
         "колонка выходит в интернет из страны, где Spotify не работает",
-        "Нужно, чтобы запросы колонки шли через страну, где он работает.",
+        "Включите переключатель «Spotify» в настройках VPN Джарвиса (нужен YaJarvis 0.11.8). Если он уже включён, выберите сервер в другой стране.",
     ),
     ("not registered", NOT_LISTED, ADD_USER),
     ("not be registered", NOT_LISTED, ADD_USER),
@@ -178,25 +179,37 @@ pub fn needs_login(e: &str) -> bool {
     e == EXPIRED || e == NO_SCOPE
 }
 
-fn http(method: &str, url: &str, auth: &str, form: Option<&[(&str, &str)]>) -> Result<Reply, String> {
-    let req = ureq::request(method, url).timeout(HTTP_TIMEOUT).set("Authorization", auth);
-    let res = match form {
-        Some(f) => req.send_form(f),
-        None if method == "GET" => req.call(),
-        None => req.set("Content-Length", "0").send_bytes(&[]),
-    };
-    match res {
-        Ok(r) => {
-            let status = r.status();
-            Ok(Reply { status, body: r.into_string().unwrap_or_default() })
+/// Запрос к Spotify по той дороге, которую выбрал хозяин: напрямую или через VPN Джарвиса.
+async fn http(method: &'static str, url: String, auth: String, form: &[(&'static str, &str)]) -> Result<Reply, String> {
+    let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT);
+    let agent = match net::known(&mut net::road()).await {
+        Route::Direct => agent,
+        Route::Vpn { socks, user, pass } => {
+            let proxy = ureq::Proxy::new(format!("socks5://{user}:{pass}@{socks}"));
+            agent.proxy(proxy.map_err(|_| format!("{}: непонятный адрес", net::VPN_DOWN))?)
         }
-        Err(ureq::Error::Status(status, r)) => Ok(Reply { status, body: r.into_string().unwrap_or_default() }),
-        Err(_) => Err("нет связи со Spotify".into()),
-    }
-}
-
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    tokio::task::spawn_blocking(f).await.map_err(|_| "внутренняя ошибка".to_string())
+        Route::Blocked(why) => return Err(format!("{}: {why}", net::VPN_DOWN)),
+    };
+    let form: Vec<(&'static str, String)> = form.iter().map(|(k, v)| (*k, v.to_string())).collect();
+    tokio::task::spawn_blocking(move || {
+        let req = agent.build().request(method, &url).set("Authorization", &auth);
+        let res = if !form.is_empty() {
+            req.send_form(&form.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())
+        } else if method == "GET" {
+            req.call()
+        } else {
+            req.set("Content-Length", "0").send_bytes(&[])
+        };
+        match res {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => {
+                let status = r.status();
+                Ok(Reply { status, body: r.into_string().unwrap_or_default() })
+            }
+            Err(_) => Err("нет связи со Spotify".into()),
+        }
+    })
+    .await
+    .map_err(|_| "внутренняя ошибка".to_string())?
 }
 
 fn cached(slot: &Mutex<Option<(String, Instant)>>) -> Option<String> {
@@ -213,7 +226,7 @@ async fn app_token(keys: &Keys, base: &Base) -> Result<String, String> {
     }
     let url = format!("{}/api/token", base.accounts);
     let auth = basic_auth(&keys.client_id, &keys.client_secret);
-    let r = blocking(move || http("POST", &url, &auth, Some(&[("grant_type", "client_credentials")]))).await??;
+    let r = http("POST", url, auth, &[("grant_type", "client_credentials")]).await?;
     if !(200..300).contains(&r.status) {
         return Err(refused(&r));
     }
@@ -256,10 +269,7 @@ async fn user_token(keys: &Keys, base: &Base, store_path: &Path) -> Result<Strin
     let mut last = String::new();
     for rt in refresh_candidates(&keys.refresh_token, &effective) {
         let (url, auth) = (format!("{}/api/token", base.accounts), auth.clone());
-        let r = blocking(move || {
-            http("POST", &url, &auth, Some(&[("grant_type", "refresh_token"), ("refresh_token", &rt)]))
-        })
-        .await??;
+        let r = http("POST", url, auth, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await?;
         if (200..300).contains(&r.status) {
             let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
             let t = parse_token(&v)?;
@@ -287,16 +297,8 @@ pub struct Exchange {
 pub async fn exchange_code(base: &Base, keys: &Keys, code: &str, redirect_uri: &str) -> Result<Exchange, String> {
     let url = format!("{}/api/token", base.accounts);
     let auth = basic_auth(&keys.client_id, &keys.client_secret);
-    let (code, redirect) = (code.to_string(), redirect_uri.to_string());
-    let r = blocking(move || {
-        http(
-            "POST",
-            &url,
-            &auth,
-            Some(&[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &redirect)]),
-        )
-    })
-    .await??;
+    let form = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect_uri)];
+    let r = http("POST", url, auth, &form).await?;
     if !(200..300).contains(&r.status) {
         return Err(if is_invalid_grant(r.status, &r.body) { "invalid_grant".into() } else { refused(&r) });
     }
@@ -327,7 +329,7 @@ fn me_reply(r: Reply) -> Result<String, String> {
 /// `GET /v1/me` с уже полученным access-токеном.
 pub async fn me_with_access(base: &Base, access: &str) -> Result<String, String> {
     let (u, auth) = (format!("{}/v1/me", base.api), format!("Bearer {access}"));
-    me_reply(blocking(move || http("GET", &u, &auth, None)).await??)
+    me_reply(http("GET", u, auth, &[]).await?)
 }
 
 /// `GET /v1/me` от имени сохранённого пользователя.
@@ -358,7 +360,7 @@ async fn user_call(keys: &Keys, base: &Base, store_path: &Path, method: &'static
     for attempt in 0..2 {
         let tok = user_token(keys, base, store_path).await?;
         let (u, auth) = (url.clone(), format!("Bearer {tok}"));
-        let r = blocking(move || http(method, &u, &auth, None)).await??;
+        let r = http(method, u, auth, &[]).await?;
         if r.status == 401 && attempt == 0 {
             *USER_TOKEN.lock().unwrap() = None;
             continue;
@@ -371,7 +373,7 @@ async fn user_call(keys: &Keys, base: &Base, store_path: &Path, method: &'static
 /// Подходят ли ключи приложения. `Err` — Spotify не ответил, и это не значит, что они неверны.
 pub async fn check_app(base: &Base, keys: &Keys) -> Result<bool, String> {
     let (url, auth) = (format!("{}/api/token", base.accounts), basic_auth(&keys.client_id, &keys.client_secret));
-    let r = blocking(move || http("POST", &url, &auth, Some(&[("grant_type", "client_credentials")]))).await??;
+    let r = http("POST", url, auth, &[("grant_type", "client_credentials")]).await?;
     match r.status {
         200..=299 => Ok(true),
         400 | 401 => Ok(false),
@@ -396,7 +398,7 @@ pub async fn app_get(keys: &Keys, base: &Base, url: String) -> Result<Value, Str
     for attempt in 0..2 {
         let tok = app_token(keys, base).await?;
         let (u, auth) = (url.clone(), format!("Bearer {tok}"));
-        let r = blocking(move || http("GET", &u, &auth, None)).await??;
+        let r = http("GET", u, auth, &[]).await?;
         if r.status == 401 && attempt == 0 {
             *APP_TOKEN.lock().unwrap() = None;
             continue;
@@ -487,7 +489,7 @@ mod tests {
         assert_eq!(why(503, "upstream connect error"), "сбой на стороне Spotify (HTTP 503)");
         assert_eq!(why(403, r#"{"error":{"status":403,"message":"Forbidden."}}"#), "HTTP 403");
         let country = why(403, "Spotify is unavailable in this country");
-        assert!(is_refusal(&country) && cure(&country).contains("страну"));
+        assert!(is_refusal(&country) && cure(&country).contains("VPN"));
         assert!(!is_refusal(EXPIRED) && !is_refusal(BAD_KEYS));
     }
 

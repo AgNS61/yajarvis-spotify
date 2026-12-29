@@ -8,6 +8,7 @@ use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::net::{self, Route};
 use crate::pick::Kind;
 use crate::proxy::Proxy;
+use crate::relay;
 use crate::setup::{self, Setup};
 use crate::soloist::{Op, Reach, Soloist, SpotState, WS_ADDR};
 use crate::speaker::Speaker;
@@ -359,6 +360,8 @@ struct Shared {
     /// Что последним сказали ядру в `state`: активен ли Spotify (для журнала).
     reported_active: Arc<AtomicBool>,
     pausing: Arc<Mutex<Option<Pausing>>>,
+    /// Звук Soloist идёт через плагин: `volume` ядра задаёт его громкость, как у YouTube.
+    relay: Option<relay::Volume>,
     level: Arc<tokio::sync::watch::Sender<Level>>,
     speaker: Arc<Speaker>,
     /// Ядро шлёт запросы параллельно, а запуск и пауза должны идти в том порядке, в каком их просили.
@@ -952,7 +955,10 @@ impl Shared {
         let sp = self.seen().sp;
         let view = self.view(sp.as_ref());
         let mut state = music::remote(sp.as_ref(), &view);
-        if self.pausing.lock().unwrap().as_ref().is_some_and(|p| !p.released && p.at.elapsed() < RELEASE_WAIT) {
+        if self.relay.as_ref().is_some_and(relay::Volume::live) {
+            // Динамик не занят: под голосом Джарвиса ядру хватает `volume`, пауза не нужна.
+            state["mixed"] = json!(true);
+        } else if self.pausing.lock().unwrap().as_ref().is_some_and(|p| !p.released && p.at.elapsed() < RELEASE_WAIT) {
             // Голос Джарвиса и Soloist не делят динамик: ядро переспросит и заговорит, когда он свободен.
             state["pcm_released"] = json!(false);
         }
@@ -1465,6 +1471,32 @@ pub struct SpotifyPlugin {
     server: Mutex<Option<(u16, tokio::task::JoinHandle<()>)>>,
     core: Option<HostLink>,
     watch: Option<tokio::task::JoinHandle<()>>,
+    relay: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Дольше ядро звук не держит: оно само ждёт колонку до 3 с.
+const PCM_WAIT: Duration = Duration::from_secs(4);
+
+/// Ретранслятор, если он настроен: команды входа и выхода. Тесты подменяют их через окружение.
+fn relay_setup(settings: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>)> {
+    let split = |cmd: String| cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let aplay = std::env::var("JARVIS_SPOTIFY_APLAY").map(split).unwrap_or_else(|_| relay::aplay_command());
+    match std::env::var("JARVIS_SPOTIFY_CAPTURE") {
+        Ok(cmd) => Some((split(cmd), aplay)),
+        Err(_) => relay::available(Path::new(&keys::soloist_dir(settings))).then(|| (relay::capture_command(), aplay)),
+    }
+}
+
+/// Звук Soloist из петли ALSA в ядро.
+fn start_relay(settings: &Map<String, Value>, core: HostLink) -> Option<(relay::Volume, tokio::task::JoinHandle<()>)> {
+    let (capture, aplay) = relay_setup(settings)?;
+    eprintln!("spotify-плагин: звук Spotify идёт через ядро");
+    let volume = relay::Volume::default();
+    let core: relay::Core = Arc::new(move |method, params| {
+        let core = core.clone();
+        Box::pin(async move { core.call(method, params, PCM_WAIT).await })
+    });
+    Some((volume.clone(), relay::spawn(capture, volume, aplay, core)))
 }
 
 impl SpotifyPlugin {
@@ -1476,8 +1508,10 @@ impl SpotifyPlugin {
         let addr = settings.get("soloist_ws").and_then(Value::as_str).unwrap_or(WS_ADDR).to_string();
         let root = settings.get("root_dir").and_then(Value::as_str).unwrap_or("");
         let speaker = Arc::new(Speaker::new(root));
+        let (volume, relay) = core.clone().and_then(|core| start_relay(settings, core)).unzip();
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
+            relay: volume,
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
             shelf: Arc::new(Mutex::new(Shelf::default())),
@@ -1499,7 +1533,7 @@ impl SpotifyPlugin {
             tokio::spawn(net::follow(core));
             tokio::spawn(guide_soloist(state.clone(), login.clone(), format!("{root}/proc").into()));
         }
-        let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch };
+        let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch, relay };
         p.apply(settings, true);
         p
     }
@@ -1589,6 +1623,9 @@ impl Plugin for SpotifyPlugin {
         // Сразу, а не в очереди ответов: порядок громкостей важен.
         if method == "volume" && let Some(v) = params["v"].as_f64() {
             sh.level.send_modify(|l| l.hear(v));
+            if let Some(relay) = &sh.relay {
+                relay.set(v as f32);
+            }
         }
         if method == "event" {
             sh.dialog(params["type"].as_str().unwrap_or(""));
@@ -1668,7 +1705,7 @@ impl Plugin for SpotifyPlugin {
         if let Some((_, h)) = self.server.lock().unwrap().take() {
             h.abort();
         }
-        if let Some(h) = &self.watch {
+        for h in self.watch.iter().chain(&self.relay) {
             h.abort();
         }
     }

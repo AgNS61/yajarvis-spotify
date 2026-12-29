@@ -7,6 +7,7 @@ pub mod net;
 pub mod pick;
 pub mod plugin;
 pub mod proxy;
+pub mod relay;
 pub mod setup;
 pub mod soloist;
 pub mod speaker;

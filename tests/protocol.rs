@@ -1943,3 +1943,29 @@ async fn other_speakers_are_not_restarted_for_the_midi_fix() {
     assert!(p.starts().is_empty());
     p.finish().await;
 }
+
+/// Звук идёт через ядро: на время голоса ядро приглушает музыку громкостью и паузу не ставит.
+#[tokio::test(flavor = "current_thread")]
+async fn sound_through_the_core_is_ducked_instead_of_paused() {
+    let capture = std::env::temp_dir().join(format!("spotify-capture-{}.sh", std::process::id()));
+    // Как loopback: 20 мс звука (0x0101) каждые 20 мс.
+    std::fs::write(&capture, "head -c 3840 /dev/zero | tr '\\0' '\\1' > \"$0.pcm\"\nwhile cat \"$0.pcm\"; do sleep 0.02; done\n").unwrap();
+    let env = [("JARVIS_SPOTIFY_CAPTURE", format!("sh {}", capture.display())), ("JARVIS_SPOTIFY_APLAY", "false".to_string())];
+    let mut p = harness::start_env("mixed", None, json!({}), &env).await;
+    p.playing();
+    let t = std::time::Instant::now();
+    let mut st = p.music("state", json!(null)).await["state"].clone();
+    while st["mixed"] != true || st["playing"] != true {
+        assert!(t.elapsed().as_secs() < 5, "{st}");
+        ms(50).await;
+        st = p.music("state", json!(null)).await["state"].clone();
+    }
+    assert!(p.told.iter().any(|(m, c)| m == "music.pcm" && c["first"] == true && !c["pcm"].as_str().unwrap().is_empty()));
+    // Пауза человека по-прежнему останавливает музыку.
+    let st = p.music("pause", json!(null)).await["state"].clone();
+    assert_eq!((st["paused"].clone(), st["pcm_released"].clone()), (json!(true), json!(null)), "{st}");
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    p.finish().await;
+    let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
+    let _ = std::fs::remove_file(capture);
+}

@@ -510,6 +510,7 @@ dependencies = [
 name = "spotify-plugin"
 version = "0.3.6"
 dependencies = [
+ "base64",
  "jarvis-plugin-sdk",
  "libc",
  "serde",

@@ -417,25 +417,20 @@ async fn update_brings_the_midi_sound_fix_to_a_mended_start_script() {
     assert_eq!(std::fs::read_to_string(start).unwrap(), format!("exit 0\n{JOINED}"));
 }
 
-/// То же у тех, кто уже обновился: версия последняя, и обновление ничего не исправит.
+/// То же у тех, кто уже обновился. Сам плагин починку звука не добавляет: она может и убрать его.
 #[tokio::test(flavor = "current_thread")]
-async fn split_start_script_is_healed_without_an_update() {
+async fn split_start_script_is_joined_without_an_update() {
     let (s, dir) = setup("heal", "#!/bin/sh\n", None).await;
     let solo = dir.join("solo");
-    std::fs::create_dir_all(solo.join("scripts")).unwrap();
-    std::fs::write(solo.join("scripts/migrate-standalone-start.sh"), MIGRATE).unwrap();
+    std::fs::create_dir_all(&solo).unwrap();
     let start = solo.join("start.sh");
-    let ran = format!("touch {}\n", dir.join("ran").display());
-    std::fs::write(&start, format!("{ran}{SPLIT}")).unwrap();
+    std::fs::write(&start, SPLIT).unwrap();
     s.heal(&solo.join(""));
-    assert_eq!(finish(&s).await, Stage::Idle);
-    assert_eq!(std::fs::read_to_string(&start).unwrap(), format!("{ran}{JOINED}"));
-    assert!(!dir.join("ran").exists(), "музыка может играть: перезапуск не здесь");
-    s.heal(&solo);
-    assert_eq!(s.stage(), Stage::Idle, "второй раз чинить нечего");
+    assert_eq!(std::fs::read_to_string(&start).unwrap(), JOINED.replace("export SOLOIST_DMIX_FIX=1\n", ""));
     // Запуск самого пакета работает и так: чужой файл не трогаем.
     let own = "LD_LIBRARY_PATH=\"/x/lib64\" \\\nLD_PRELOAD=\"\" \\\nnohup /x/bin/soloist &\n";
     std::fs::write(&start, own).unwrap();
     s.heal(&solo);
     assert_eq!((s.stage(), std::fs::read_to_string(&start).unwrap().as_str()), (Stage::Idle, own));
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1330,12 +1330,11 @@ async fn watch_soloist(state: Arc<Mutex<Shared>>, addr: String, core: HostLink, 
 
 /// Ведёт Soloist той же дорогой, что и запросы плагина: звук он качает сам. Пока VPN для Spotify
 /// выключен, не трогает его вовсе, а включат — один раз перезапускает, когда музыка не играет.
-/// Так же перезапускает, если в `start.sh` появилась починка звука для Миди (Issue #13).
 async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, proc: PathBuf) {
     let file = PathBuf::from(DATA_DIR).join(PROXY_FILE);
     let mut road = net::road();
     let mut proxy: Option<Proxy> = None;
-    let (mut tries, mut fixes) = (0, 0);
+    let mut tries = 0;
     login.heal_soloist();
     loop {
         let vpn = matches!(*road.borrow_and_update(), Some(Route::Vpn { .. }));
@@ -1355,13 +1354,6 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, proc: PathB
                     tries += 1;
                     login.restart_soloist();
                 }
-            }
-        }
-        if fixes < GUIDE_TRIES && env.as_ref().is_some_and(|e| login.soloist_lacks_sound_fix(e)) {
-            let sh = state.lock().unwrap().clone();
-            if sh.quiet_now().await {
-                fixes += 1;
-                login.restart_soloist();
             }
         }
         let _ = tokio::time::timeout(GUIDE_EVERY, road.changed()).await;

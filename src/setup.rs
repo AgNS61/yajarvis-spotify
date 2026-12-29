@@ -136,8 +136,6 @@ enum Job {
     /// Папка Soloist.
     Update(PathBuf),
     Mend(PathBuf),
-    /// Поправить `start.sh`, не запуская его.
-    Heal(PathBuf),
     /// Запустить заново: прокси плеер узнаёт только при запуске.
     Reroute(PathBuf),
 }
@@ -193,11 +191,13 @@ impl Setup {
         }
     }
 
-    /// Плагин 0.3.5 и 0.3.6 разносил `nohup` и плеер по строкам. Миграция пакета такой запуск не узнаёт и не добавляет
-    /// починку звука для Миди (Issue #13). Собирает строку обратно и повторяет миграцию. Soloist не перезапускает.
+    /// Плагин 0.3.5 и 0.3.6 разносил `nohup` и плеер по строкам, а обновления пакета такой запуск не узнают и
+    /// пропускают свои правки. Собирает строку обратно. Саму починку звука для Миди (`SOLOIST_DMIX_FIX=1`) не
+    /// добавляет: в Soloist 1.6.3 она может и убрать звук (Horohi/soloist-station-lite#49).
     pub fn heal(&self, dir: &Path) {
-        if std::fs::read_to_string(dir.join("start.sh")).is_ok_and(|s| split_by_us(&s)) {
-            self.spawn(Job::Heal(dir.to_path_buf()));
+        let start = dir.join("start.sh");
+        if std::fs::read_to_string(&start).is_ok_and(|s| split_by_us(&s)) {
+            let _ = mend_file(&start);
         }
     }
 
@@ -242,7 +242,6 @@ impl Setup {
                 Job::Remove(script) => ("удалён", me.uninstall(script).await.map(|()| Stage::Removed)),
                 Job::Update(dir) => ("обновлён", me.upgrade(dir).await),
                 Job::Mend(dir) => ("запущен", me.repair(dir).await.map(|()| Stage::Done)),
-                Job::Heal(dir) => ("поправлен: строка запуска", me.migrate(dir).await.map(|()| Stage::Idle)),
                 Job::Reroute(dir) => ("перезапущен", me.restart(dir).await.map(|()| Stage::Idle)),
             };
             let _ = std::fs::remove_dir_all(&me.env.work);
@@ -260,7 +259,7 @@ impl Setup {
                     // Установщик ключ не печатает, но на страницу и в журнал он не должен попасть никогда.
                     Stage::Failed(why, match &job {
                         Job::Install(order) | Job::Rekey(order, _) => log.replace(&order.key, "…"),
-                        Job::Remove(_) | Job::Update(_) | Job::Mend(_) | Job::Heal(_) | Job::Reroute(_) => log,
+                        Job::Remove(_) | Job::Update(_) | Job::Mend(_) | Job::Reroute(_) => log,
                     })
                 }
             };
@@ -429,21 +428,6 @@ impl Setup {
         self.say("Перезапускаю Soloist");
         std::fs::create_dir_all(&self.env.work).map_err(|_| ("не удалось создать временную папку".to_string(), String::new()))?;
         self.script(&dir.join("start.sh")).await
-    }
-
-    async fn migrate(&self, dir: &Path) -> Result<(), (String, String)> {
-        let plain = |why: &str| (why.to_string(), String::new());
-        self.say("Поправляю запуск Soloist");
-        std::fs::create_dir_all(&self.env.work).map_err(|_| plain("не удалось создать временную папку"))?;
-        mend_file(&dir.join("start.sh")).map_err(|_| plain("не удалось записать настройки Soloist"))?;
-        let script = dir.join("scripts/migrate-standalone-start.sh");
-        if !script.is_file() {
-            return Ok(());
-        }
-        let mut cmd = tokio::process::Command::new("/bin/sh");
-        // Путь без косой черты в конце: так его передают скрипты пакета.
-        cmd.arg(script).arg(dir.to_string_lossy().trim_end_matches('/'));
-        self.execute(cmd, "").await
     }
 
     async fn repair(&self, dir: &Path) -> Result<(), (String, String)> {

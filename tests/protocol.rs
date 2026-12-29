@@ -1920,30 +1920,6 @@ async fn deaf_start_script_is_not_repeated_forever() {
     p.finish().await;
 }
 
-/// Issue #13: миграция добавила в `start.sh` починку звука, а Soloist работает ещё без неё.
-#[tokio::test(flavor = "current_thread")]
-async fn soloist_is_restarted_once_to_get_the_midi_sound_fix() {
-    let mut p = harness::start("midi-sound", None).await;
-    p.boot_soloist("export SOLOIST_DMIX_FIX=1");
-    p.playing();
-    p.listen(4500).await;
-    assert!(p.starts().is_empty(), "музыка играет");
-    p.now("{}", "paused", 1000);
-    p.listen(7000).await;
-    assert_eq!(p.starts(), [""], "один раз, и без прокси");
-    p.finish().await;
-}
-
-/// В `start.sh` чистой установки эта строка есть у всех моделей, но с отступом: внутри ветки для Миди.
-#[tokio::test(flavor = "current_thread")]
-async fn other_speakers_are_not_restarted_for_the_midi_fix() {
-    let mut p = harness::start("not-midi", None).await;
-    p.boot_soloist("case lite in\n    *cucumber*)\n        export SOLOIST_DMIX_FIX=1\n        ;;\nesac");
-    p.listen(5000).await;
-    assert!(p.starts().is_empty());
-    p.finish().await;
-}
-
 /// Звук идёт через ядро: на время голоса ядро приглушает музыку громкостью и паузу не ставит.
 #[tokio::test(flavor = "current_thread")]
 async fn sound_through_the_core_is_ducked_instead_of_paused() {

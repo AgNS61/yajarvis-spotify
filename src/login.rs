@@ -1222,14 +1222,7 @@ impl Login {
         self.setup.heal(&self.soloist_file(""));
     }
 
-    /// Миграция уже добавила в `start.sh` починку звука для Миди, а Soloist с этим окружением запущен ещё без неё.
-    /// Миграция пишет строку без отступа. С отступом она есть у всех моделей, внутри ветки для Миди.
-    pub fn soloist_lacks_sound_fix(&self, env: &[u8]) -> bool {
-        !env.split(|b| *b == 0).any(|v| v == b"SOLOIST_DMIX_FIX=1")
-            && std::fs::read_to_string(self.soloist_file("start.sh")).is_ok_and(|s| s.lines().any(|l| l == "export SOLOIST_DMIX_FIX=1"))
-    }
-
-    /// Запустить Soloist заново, чтобы он узнал новое окружение: прокси или починку звука.
+    /// Запустить Soloist заново, чтобы он узнал прокси.
     pub fn restart_soloist(&self) {
         self.setup.reroute(&self.soloist_file(""));
     }

@@ -191,16 +191,6 @@ impl Setup {
         }
     }
 
-    /// Плагин 0.3.5 и 0.3.6 разносил `nohup` и плеер по строкам, а обновления пакета такой запуск не узнают и
-    /// пропускают свои правки. Собирает строку обратно. Саму починку звука для Миди (`SOLOIST_DMIX_FIX=1`) не
-    /// добавляет: в Soloist 1.6.3 она может и убрать звук (Horohi/soloist-station-lite#49).
-    pub fn heal(&self, dir: &Path) {
-        let start = dir.join("start.sh");
-        if std::fs::read_to_string(&start).is_ok_and(|s| split_by_us(&s)) {
-            let _ = mend_file(&start);
-        }
-    }
-
     pub fn via(&self, proxy: Option<String>) {
         *self.via.lock().unwrap() = proxy;
     }
@@ -242,7 +232,7 @@ impl Setup {
                 Job::Remove(script) => ("удалён", me.uninstall(script).await.map(|()| Stage::Removed)),
                 Job::Update(dir) => ("обновлён", me.upgrade(dir).await),
                 Job::Mend(dir) => ("запущен", me.repair(dir).await.map(|()| Stage::Done)),
-                Job::Reroute(dir) => ("перезапущен", me.restart(dir).await.map(|()| Stage::Idle)),
+                Job::Reroute(dir) => ("перезапущен через VPN Джарвиса", me.restart(dir).await.map(|()| Stage::Idle)),
             };
             let _ = std::fs::remove_dir_all(&me.env.work);
             let stage = match result {
@@ -372,8 +362,6 @@ impl Setup {
         let player = player_print(dir);
         // Сначала остановить: работающий Soloist занимает память, в которую качается пакет.
         self.say("Останавливаю Soloist");
-        // До миграции из нового пакета: она должна узнать строку запуска.
-        let _ = mend_file(&dir.join("start.sh"));
         let put = match self.script(&dir.join("stop.sh")).await {
             Ok(()) => self.replace(dir, &latest).await,
             Err(e) => Err(e),
@@ -425,7 +413,7 @@ impl Setup {
     }
 
     async fn restart(&self, dir: &Path) -> Result<(), (String, String)> {
-        self.say("Перезапускаю Soloist");
+        self.say("Перевожу Soloist на VPN Джарвиса");
         std::fs::create_dir_all(&self.env.work).map_err(|_| ("не удалось создать временную папку".to_string(), String::new()))?;
         self.script(&dir.join("start.sh")).await
     }
@@ -529,33 +517,14 @@ fn with_key(script: &str, key: &str) -> Option<String> {
 /// Скрипт пакета, в котором библиотеки Soloist получает только Soloist, а не `nohup`: `None` — менять нечего.
 /// Было `LD_LIBRARY_PATH=… LD_PRELOAD=… nohup soloist`, станет `nohup env LD_LIBRARY_PATH=… LD_PRELOAD=… soloist`.
 /// Системному `nohup` чужая glibc не подходит, если своя старше: Станция Миди с GLIBC 2.30.
-/// Всё в одной строке: `migrate-standalone-start.sh` ищет `^nohup … /bin/soloist` и иначе молча пропускает починки.
 fn mended(script: &str) -> Option<String> {
-    let lines: Vec<&str> = script.split_inclusive('\n').collect();
-    let goes_on = |l: &str| l.trim_end().ends_with('\\');
-    let first = lines.iter().position(|l| l.strip_prefix(OURS).unwrap_or(l).starts_with("LD_LIBRARY_PATH=") && goes_on(l))?;
-    let ours = lines[first].starts_with(OURS);
-    let assigned = 1 + lines[first + 1..].iter().take_while(|l| l.starts_with("LD_") && goes_on(l)).count();
-    let command = lines.get(first + assigned)?;
-    let command = if ours { command } else { command.strip_prefix("nohup ")? };
-    if !command.starts_with('/') {
-        return None;
-    }
-    let mut line = String::from(OURS);
-    for part in &lines[first..first + assigned] {
-        // В установщике строка лежит внутри heredoc, и косых черт на конце две.
-        line += part.strip_prefix(OURS).unwrap_or(part).trim_end().trim_end_matches('\\').trim_end();
-        line.push(' ');
-    }
-    Some([&lines[..first].concat(), &line, command, &lines[first + assigned + 1..].concat()].concat())
-}
-
-/// Начало строки запуска после правки плагина.
-const OURS: &str = "nohup env ";
-
-/// Запуск поправил плагин 0.3.5 или 0.3.6, и плеер остался на отдельной строке.
-fn split_by_us(script: &str) -> bool {
-    script.lines().any(|l| l.starts_with("nohup env LD_LIBRARY_PATH=")) && mended(script).is_some()
+    let mut lines: Vec<String> = script.split_inclusive('\n').map(String::from).collect();
+    let first = lines.iter().position(|l| l.starts_with("LD_LIBRARY_PATH=") && l.trim_end().ends_with('\\'))?;
+    let assigned = lines[first..].iter().take_while(|l| l.starts_with("LD_") && l.trim_end().ends_with('\\')).count();
+    let command = lines.get(first + assigned)?.strip_prefix("nohup /").map(|rest| format!("/{rest}"))?;
+    lines[first + assigned] = command;
+    lines[first] = format!("nohup env {}", lines[first]);
+    Some(lines.concat())
 }
 
 fn mend_file(path: &Path) -> std::io::Result<()> {

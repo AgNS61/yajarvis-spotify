@@ -1335,7 +1335,6 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, proc: PathB
     let mut road = net::road();
     let mut proxy: Option<Proxy> = None;
     let mut tries = 0;
-    login.heal_soloist();
     loop {
         let vpn = matches!(*road.borrow_and_update(), Some(Route::Vpn { .. }));
         let env = login.soloist_env(&proc);

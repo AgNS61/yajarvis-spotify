@@ -1217,11 +1217,6 @@ impl Login {
         std::fs::read(proc.join(pid.trim()).join("environ")).ok()
     }
 
-    /// Поправить `start.sh`, который плагин прежних версий сделал непонятным для миграции пакета (см. `Setup::heal`).
-    pub fn heal_soloist(&self) {
-        self.setup.heal(&self.soloist_file(""));
-    }
-
     /// Запустить Soloist заново, чтобы он узнал прокси.
     pub fn restart_soloist(&self) {
         self.setup.reroute(&self.soloist_file(""));

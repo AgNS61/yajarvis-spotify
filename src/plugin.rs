@@ -1261,43 +1261,65 @@ impl Shared {
                 let answer = self.shuffle(on).await?;
                 Some(json!({"handled": true, "answer": answer}))
             }
-            Phrase::Play { want, query } => {
-                // Модель слышит ту же фразу и уже включила музыку сама: второй раз не нужно.
-                if self.flags.lock().unwrap().core_asked.is_some_and(|at| at.elapsed() < SAME_REQUEST) {
-                    return None;
-                }
-                if self.ctx.missing_keys(want) {
-                    return Some(json!({"handled": true, "answer": NO_KEYS}));
-                }
-                // Играть нечем — говорим сразу, не обещая «Включаю». Не уложились в бюджет — null.
-                let seen = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_fresh()).await.ok()?;
-                if let Some(r) = seen.err {
-                    return Some(json!({"handled": true, "answer": r}));
-                }
-                let (answer, label) = match want {
-                    Want::Liked => ("Включаю любимое в Spotify.".to_string(), "Любимое".to_string()),
-                    Want::LikedShuffle => ("Включаю любимое вперемешку в Spotify.".into(), "Любимое".into()),
-                    Want::Wave => ("Включаю рекомендации в Spotify.".into(), "Рекомендации".into()),
-                    Want::Music => ("Включаю музыку в Spotify.".into(), "Музыка".into()),
-                    Want::Find(_) => (format!("Ищу «{query}» в Spotify."), query.clone()),
-                };
-                let asked = {
-                    let mut f = self.flags.lock().unwrap();
-                    f.stopped = None;
-                    f.starting = Some(Starting { label, uri: String::new(), at: Instant::now(), patience: STARTING_FOR });
-                    f.asked += 1;
-                    f.asked
-                };
-                let state = music::remote(None, &self.view(None));
-                let me = self.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = me.play_by_phrase(want, &query, asked).await {
-                        eprintln!("spotify-плагин: запуск не удался: {e}");
-                    }
-                });
-                Some(json!({"handled": true, "answer": answer, "state": state}))
-            }
+            Phrase::Open => self.open().await,
+            Phrase::Play { want, query } => self.play_phrase(want, query).await,
         }
+    }
+
+    /// «Включи спотифай»: продолжить то, что стоит на паузе, а если нечего — включить музыку. Без нас ядро примет
+    /// это за команду умного дома и отдаст Алисе.
+    async fn open(&self) -> Option<Value> {
+        if self.flags.lock().unwrap().core_asked.is_some_and(|at| at.elapsed() < SAME_REQUEST) {
+            return None;
+        }
+        let seen = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?;
+        // Играющее тоже «продолжаем»: ядро ставит паузу, пока слушает, и опрос мог её не застать.
+        let Some(mut sp) = seen.sp.filter(|sp| !sp.elsewhere) else {
+            return self.play_phrase(Want::Music, String::new()).await;
+        };
+        if let Err(e) = self.sound(vec![Op::Resume]).await {
+            return Some(json!({"handled": true, "answer": e}));
+        }
+        sp.status = "playing".into();
+        let state = music::remote(Some(&sp), &self.view(Some(&sp)));
+        Some(json!({"handled": true, "answer": "Продолжаю в Spotify.", "state": state}))
+    }
+
+    async fn play_phrase(&self, want: Want, query: String) -> Option<Value> {
+        // Модель слышит ту же фразу и уже включила музыку сама: второй раз не нужно.
+        if self.flags.lock().unwrap().core_asked.is_some_and(|at| at.elapsed() < SAME_REQUEST) {
+            return None;
+        }
+        if self.ctx.missing_keys(want) {
+            return Some(json!({"handled": true, "answer": NO_KEYS}));
+        }
+        // Играть нечем — говорим сразу, не обещая «Включаю». Не уложились в бюджет — null.
+        let seen = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_fresh()).await.ok()?;
+        if let Some(r) = seen.err {
+            return Some(json!({"handled": true, "answer": r}));
+        }
+        let (answer, label) = match want {
+            Want::Liked => ("Включаю любимое в Spotify.".to_string(), "Любимое".to_string()),
+            Want::LikedShuffle => ("Включаю любимое вперемешку в Spotify.".into(), "Любимое".into()),
+            Want::Wave => ("Включаю рекомендации в Spotify.".into(), "Рекомендации".into()),
+            Want::Music => ("Включаю музыку в Spotify.".into(), "Музыка".into()),
+            Want::Find(_) => (format!("Ищу «{query}» в Spotify."), query.clone()),
+        };
+        let asked = {
+            let mut f = self.flags.lock().unwrap();
+            f.stopped = None;
+            f.starting = Some(Starting { label, uri: String::new(), at: Instant::now(), patience: STARTING_FOR });
+            f.asked += 1;
+            f.asked
+        };
+        let state = music::remote(None, &self.view(None));
+        let me = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = me.play_by_phrase(want, &query, asked).await {
+                eprintln!("spotify-плагин: запуск не удался: {e}");
+            }
+        });
+        Some(json!({"handled": true, "answer": answer, "state": state}))
     }
 }
 

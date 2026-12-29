@@ -1945,3 +1945,29 @@ async fn sound_through_the_core_is_ducked_instead_of_paused() {
     let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
     let _ = std::fs::remove_file(capture);
 }
+
+/// Журнал 30.12, 00:09:19: «включи спотифай» ядро отдало Алисе как команду умного дома, и музыка осталась на паузе.
+#[tokio::test(flavor = "current_thread")]
+async fn turning_spotify_on_continues_the_paused_track() {
+    let mut p = harness::start("open-paused", None).await;
+    p.now("{}", "paused", 1000);
+    let r = p.call("command", json!("включи мой спотифай")).await;
+    assert_eq!((&r["handled"], &r["answer"]), (&json!(true), &json!("Продолжаю в Spotify.")), "{r}");
+    assert_eq!(r["state"]["active"], json!(true), "ядро следит за Spotify: {r}");
+    p.wait_log(1).await;
+    ms(300).await;
+    assert_eq!(p.log(), ["play"], "тот же трек, без нового поиска");
+    p.finish().await;
+}
+
+/// Продолжать нечего: то же, что «включи музыку в спотифай».
+#[tokio::test(flavor = "current_thread")]
+async fn turning_spotify_on_with_nothing_paused_starts_music() {
+    let mut p = harness::start("open-idle", None).await;
+    let opened = p.call("command", json!("включи спотифай")).await;
+    let asked = p.call("command", json!("включи музыку в спотифай")).await;
+    assert_eq!(opened["handled"], json!(true), "{opened}");
+    assert_eq!(opened["answer"], asked["answer"]);
+    assert_eq!(p.call("command", json!("выключи спотифай")).await, json!(null));
+    p.finish().await;
+}

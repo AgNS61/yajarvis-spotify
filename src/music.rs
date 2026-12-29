@@ -182,6 +182,8 @@ pub enum Phrase {
     Play { want: Want, query: String },
     /// «Перемешай» / «по порядку» — только пока играет Spotify.
     Shuffle(bool),
+    /// «Включи спотифай»: ни трека, ни исполнителя не назвали.
+    Open,
 }
 
 const PREPS: &[&str] = &["в", "во", "на", "через", "из", "по", "с"];
@@ -366,6 +368,12 @@ pub fn asks_playlists(text: &str) -> bool {
     text.starts_with("какие ") && text.contains(" плейлист") && !text.contains("яндекс")
 }
 
+/// «Включи спотифай», «запусти мой Spotify»: кроме глагола и названия, в просьбе ничего нет.
+fn opens(text: &str) -> bool {
+    let (names, rest): (Vec<&str>, Vec<&str>) = text.split_whitespace().partition(|w| NAMES.contains(w));
+    names.len() == 1 && rest.iter().any(|w| is_play_verb(w)) && rest.iter().all(|w| is_verb(w) || MINE.contains(w))
+}
+
 /// Разбор нормализованной фразы (нижний регистр, ё→е, без знаков). `None` — не наша.
 pub fn phrase(text: &str) -> Option<Phrase> {
     if SHUFFLE_ON.contains(&text) {
@@ -373,6 +381,9 @@ pub fn phrase(text: &str) -> Option<Phrase> {
     }
     if SHUFFLE_OFF.contains(&text) {
         return Some(Phrase::Shuffle(false));
+    }
+    if opens(text) {
+        return Some(Phrase::Open);
     }
     let mut words: Vec<&str> = text.split_whitespace().collect();
     let at = words.windows(2).position(|w| PREPS.contains(&w[0]) && NAMES.contains(&w[1]))?;
@@ -581,6 +592,12 @@ mod tests {
         assert_eq!(phrase("жалюзи включи мой плейлист в спотифай"), None);
         assert_eq!(phrase("включи мой плейлист рок в спотифай"), play(Want::Find(Kind::Playlist), "рок"));
         assert_eq!(phrase("включи музыку в спотифай"), play(Want::Music, ""));
+        for open in ["включи спотифай", "включи мой спотифай", "включи ка спотифай", "запусти spotify пожалуйста", "давай включи мне спотифай"] {
+            assert_eq!(phrase(open), Some(Phrase::Open), "{open}");
+        }
+        for other in ["спотифай", "мой спотифай", "выключи спотифай", "ты включил спотифай", "включи свет и спотифай", "включи спотифай на кухне", "не включи спотифай"] {
+            assert_ne!(phrase(other), Some(Phrase::Open), "{other}");
+        }
         assert_eq!(phrase("включи ка музыку в спотифай"), play(Want::Music, ""));
         assert_eq!(phrase("включи ка кино в спотифай"), play(Want::Find(Kind::Any), "кино"));
     }

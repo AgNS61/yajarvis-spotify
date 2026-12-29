@@ -315,22 +315,15 @@ struct Output<'a> {
 
 /// Системный `aplay`. Общий микшер Яндекса не чистит место убитого плеера: следующий звук виснет, и колонка
 /// молчит. Поэтому `aplay` не убиваем и держим в своей группе процессов: ядро, перезапускаясь, убивает
-/// плагин вместе с его группой.
+/// плагин вместе с его группой. Без плагина `aplay` видит конец входа, доигрывает и выходит сам.
+///
+/// `PR_SET_PDEATHSIG` здесь вредит: сигнал приходит дважды, со смертью плагина и ядра следом за ним, а на
+/// втором `aplay` умирает, не отцепившись.
 struct Player(tokio::process::Child);
 
 impl Player {
     fn start(command: &mut tokio::process::Command) -> std::io::Result<Self> {
-        command.process_group(0);
-        // Плагин убили: обычно хватает конца входа, но зависший `aplay` его не заметит.
-        #[cfg(target_os = "linux")]
-        // SAFETY: между fork и exec только один системный вызов, память не выделяется.
-        unsafe {
-            command.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGINT as libc::c_ulong);
-                Ok(())
-            })
-        };
-        command.spawn().map(Self)
+        command.process_group(0).spawn().map(Self)
     }
 
     /// По SIGINT `aplay` корректно отцепляется от микшера.

@@ -76,9 +76,22 @@ fn has_loop(root: &str) -> bool {
     module || Path::new(&format!("{root}/proc/asound/Loopback")).exists()
 }
 
-/// Играет ли запущенный Soloist в петлю: видно по его окружению.
-pub fn goes_through(env: &[u8]) -> bool {
-    env.split(|b| *b == 0).any(|v| v == DEVICE.as_bytes())
+/// Пока Алиса думает и говорит, мост Soloist велит плееру закрыть звук и сам его приглушает. С петлёй динамик
+/// общий: уступать нечего, а музыку уже приглушает ядро. Иначе она вставала, а плагин закрывал и открывал
+/// динамик под голосом Алисы.
+const QUIET_BRIDGE: [&str; 2] = ["APULSE_YIELD_PATH=/tmp/soloist.yield.disabled", "SOLOIST_DUCK_PATH=/tmp/soloist_duck.disabled"];
+
+/// Запущен ли Soloist так, как нужно: `on` — играет в петлю. Видно по его окружению.
+pub fn fits(env: &[u8], on: bool) -> bool {
+    let has = |want: &str| env.split(|b| *b == 0).any(|v| v == want.as_bytes());
+    if on { has(DEVICE) && QUIET_BRIDGE.iter().all(|v| has(v)) } else { !has(DEVICE) }
+}
+
+/// Вставка плагина в `start.sh`: что до неё, она сама и что после.
+fn split_block(script: &str) -> Option<(&str, &str, &str)> {
+    let start = script.find(BLOCK_START)?;
+    let end = start + script[start..].find(BLOCK_END)? + BLOCK_END.len();
+    Some((&script[..start], &script[start..end], &script[end..]))
 }
 
 /// Приводит файлы Soloist к настройке «Приглушать музыку». Отвечает, должен ли он теперь играть в петлю;
@@ -93,9 +106,7 @@ pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
             Some(text) if text.starts_with(OURS) => std::fs::remove_file(&conf).ok()?,
             Some(_) => return None,
         }
-        if let Some((before, rest)) = script.split_once(BLOCK_START)
-            && let Some((_, after)) = rest.split_once(BLOCK_END)
-        {
+        if let Some((before, _, after)) = split_block(&script) {
             crate::setup::replace_script(&start, &format!("{before}{after}")).ok()?;
         }
         return Some(false);
@@ -103,18 +114,28 @@ pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
     if !has_loop(root) {
         return None;
     }
-    if !script.contains(SOLOIST_CONF) {
-        let at = script.lines().position(|l| l == ANCHOR)?;
-        let place: usize = script.split_inclusive('\n').take(at).map(str::len).sum();
-        let dir = dir.display().to_string();
-        let dir = dir.trim_end_matches('/');
-        let block = format!(
-            "{BLOCK_START}if [ -f {dir}/{SOLOIST_CONF} ]; then\n    \
+    let (before, old, after) = match split_block(&script) {
+        Some(parts) => parts,
+        // Петлю в `start.sh` вписали руками.
+        None if script.contains(SOLOIST_CONF) => return None,
+        None => {
+            let at = script.lines().position(|l| l == ANCHOR)?;
+            let place: usize = script.split_inclusive('\n').take(at).map(str::len).sum();
+            (&script[..place], "", &script[place..])
+        }
+    };
+    let dir = dir.display().to_string();
+    let dir = dir.trim_end_matches('/');
+    let block = format!(
+        "{BLOCK_START}if [ -f {dir}/{SOLOIST_CONF} ]; then\n    \
              [ -e {root}/proc/asound/Loopback ] || insmod /lib/modules/$(uname -r)/kernel/sound/drivers/snd-aloop.ko pcm_substreams=1 index=5 id=Loopback || true\n    \
              if [ -e {root}/proc/asound/Loopback ]; then\n        \
-             export {DEVICE} ALSA_CONFIG_PATH=/usr/share/alsa/alsa.conf:{dir}/{SOLOIST_CONF}\n    fi\nfi\n{BLOCK_END}"
-        );
-        crate::setup::replace_script(&start, &format!("{}{block}{}", &script[..place], &script[place..])).ok()?;
+             export {DEVICE} ALSA_CONFIG_PATH=/usr/share/alsa/alsa.conf:{dir}/{SOLOIST_CONF}\n        \
+             export {}\n    fi\nfi\n{BLOCK_END}",
+        QUIET_BRIDGE.join(" ")
+    );
+    if old != block {
+        crate::setup::replace_script(&start, &format!("{before}{block}{after}")).ok()?;
     }
     if made.is_none() {
         std::fs::write(&conf, format!("{OURS}{}", include_str!("../extras/soloist/jarvis-alsa.conf"))).ok()?;

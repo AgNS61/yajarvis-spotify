@@ -26,13 +26,15 @@ pub struct Speaker {
     /// Пока этот файл есть, Soloist уступает динамик Алисе и молчит нарочно.
     yielded: PathBuf,
     duck: PathBuf,
+    /// Звук Soloist идёт через плагин, и динамик у него общий со всеми: ждать, пока он освободится, незачем.
+    pub shared: std::sync::atomic::AtomicBool,
 }
 
 impl Speaker {
     /// `root` пуст везде, кроме тестов.
     pub fn new(root: &str) -> Speaker {
         let at = |path: &str| PathBuf::from(format!("{root}{path}"));
-        Speaker { proc: at("/proc"), asound: at("/proc/asound"), yielded: at("/tmp/soloist.yield"), duck: at("/tmp/soloist_duck") }
+        Speaker { proc: at("/proc"), asound: at("/proc/asound"), yielded: at("/tmp/soloist.yield"), duck: at("/tmp/soloist_duck"), shared: Default::default() }
     }
 
     /// Алису позвали, и она слушает, думает или отвечает. Её команды выполняет мост Soloist.
@@ -58,6 +60,9 @@ impl Speaker {
 
     /// Дождаться, когда динамик освободится. Где его не видно, не ждём.
     pub async fn free(&self) {
+        if self.shared.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let began = Instant::now();
         let mut since = began;
         while began.elapsed() < FREE_WAIT {

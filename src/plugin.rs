@@ -1358,15 +1358,17 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
             right = !vpn || uses(&r.url);
         }
         if let Some(env) = &env {
-            right &= relay::arrange(&sh.ctx.dir, &root, sh.ctx.duck).is_none_or(|on| on == relay::goes_through(env));
+            right &= relay::arrange(&sh.ctx.dir, &root, sh.ctx.duck).is_none_or(|on| relay::fits(env, on));
         }
         match (sound.is_some(), relay_setup(&sh.ctx.dir).is_some()) {
             (false, true) => {
                 let (volume, task) = start_relay(&sh.ctx.dir, core.clone()).unzip();
+                sh.speaker.shared.store(volume.is_some(), Ordering::Relaxed);
                 state.lock().unwrap().relay = volume;
                 sound = task;
             }
             (true, false) => {
+                sh.speaker.shared.store(false, Ordering::Relaxed);
                 state.lock().unwrap().relay = None;
                 sound.take().inspect(|t| t.abort());
             }

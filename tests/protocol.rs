@@ -324,7 +324,7 @@ mod harness {
             let proc = proc.display();
             let script = format!(
                 "{start}\necho \"$ALL_PROXY\" >> '{solo}/starts'\npid=$((4000 + $(wc -l < '{solo}/starts')))\nmkdir -p '{proc}'/$pid\n\
-                 printf 'PATH=/bin\\0ALL_PROXY=%s\\0APULSE_PLAYBACK_DEVICE=%s\\0' \"$ALL_PROXY\" \"$APULSE_PLAYBACK_DEVICE\" > '{proc}'/$pid/environ\necho $pid > '{solo}/data/soloist.pid'\n"
+                 printf 'PATH=/bin\\0ALL_PROXY=%s\\0APULSE_PLAYBACK_DEVICE=%s\\0APULSE_YIELD_PATH=%s\\0SOLOIST_DUCK_PATH=%s\\0' \"$ALL_PROXY\" \"$APULSE_PLAYBACK_DEVICE\" \"$APULSE_YIELD_PATH\" \"$SOLOIST_DUCK_PATH\" > '{proc}'/$pid/environ\necho $pid > '{solo}/data/soloist.pid'\n"
             );
             std::fs::write(self.solo.join("start.sh"), script).unwrap();
         }
@@ -334,9 +334,12 @@ mod harness {
         }
         /// Куда сейчас играет Soloist: `APULSE_PLAYBACK_DEVICE` из его окружения.
         pub fn plays_into(&self) -> String {
+            self.soloist_env("APULSE_PLAYBACK_DEVICE")
+        }
+        pub fn soloist_env(&self, name: &str) -> String {
             let pid = std::fs::read_to_string(self.solo.join("data/soloist.pid")).unwrap();
             let env = std::fs::read_to_string(self.root.join("sys/proc").join(pid.trim()).join("environ")).unwrap();
-            env.split('\0').find_map(|v| v.strip_prefix("APULSE_PLAYBACK_DEVICE=")).unwrap_or("").to_string()
+            env.split('\0').find_map(|v| v.strip_prefix(name)?.strip_prefix('=')).unwrap_or("").to_string()
         }
         /// В прошивке есть звуковая петля ALSA.
         pub fn has_loop(&self) {
@@ -1998,9 +2001,18 @@ async fn ducking_is_one_switch() {
     p.now("{}", "paused", 1000);
     p.listen(5000).await;
     assert_eq!((p.starts().len(), p.plays_into().as_str()), (1, "jarvis_spotify"));
+    // Динамик общий: уступать его Алисе не нужно, а приглушает музыку ядро, один раз, а не вместе с мостом.
+    assert_eq!(p.soloist_env("APULSE_YIELD_PATH"), "/tmp/soloist.yield.disabled");
+    assert_eq!(p.soloist_env("SOLOIST_DUCK_PATH"), "/tmp/soloist_duck.disabled");
     assert!(std::fs::read_to_string(p.solo.join("jarvis-alsa.conf")).unwrap().contains("hw:Loopback,0,0"));
     let start = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
     assert_eq!(start.matches("jarvis-alsa.conf").count(), 2, "{start}");
+    // Вставка от прошлой версии плагина: обновляется, и Soloist узнаёт о новом.
+    let old = start.replace("export APULSE_YIELD_PATH=/tmp/soloist.yield.disabled SOLOIST_DUCK_PATH=/tmp/soloist_duck.disabled\n", "true\n");
+    assert_ne!(old, start);
+    std::fs::write(p.solo.join("start.sh"), old).unwrap();
+    p.listen(4000).await;
+    assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), start);
     on["duck"] = json!(false);
     p.call("configure", on).await;
     p.listen(5000).await;
@@ -2025,5 +2037,23 @@ async fn handmade_loop_is_kept_and_firmware_without_it_is_left_alone() {
     p.boot_soloist("export APULSE_DIAG=0");
     p.listen(4500).await;
     assert!(p.starts().is_empty() && !p.solo.join("jarvis-alsa.conf").exists());
+    p.finish().await;
+}
+
+/// Со звуком через плагин динамик общий: «продолжи» не ждёт, пока договорят Джарвис или Алиса.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_does_not_wait_for_a_shared_speaker() {
+    let env = [("JARVIS_SPOTIFY_CAPTURE", "sleep 60".to_string()), ("JARVIS_SPOTIFY_APLAY", "false".to_string())];
+    let mut p = harness::start_env("shared", None, json!({}), &env).await;
+    p.playing();
+    p.now("{}", "paused", 1000);
+    p.speaker("state: RUNNING");
+    p.listen(500).await;
+    let t = std::time::Instant::now();
+    p.music("resume", json!(null)).await;
+    while p.direct().is_empty() && t.elapsed().as_millis() < 900 {
+        ms(20).await;
+    }
+    assert_eq!(p.direct(), ["play"], "ждал динамик");
     p.finish().await;
 }

@@ -60,6 +60,68 @@ pub fn capture_command() -> Vec<String> {
     v
 }
 
+/// Первая строка файла, который положил плагин: такой он потом и убирает сам, а настроенный руками не трогает.
+const OURS: &str = "# Создан плагином Spotify для YaJarvis: настройка «Приглушать музыку».\n";
+const BLOCK_START: &str = "# Плагин Spotify для YaJarvis: звук через петлю ALSA.\n";
+const BLOCK_END: &str = "# Конец вставки плагина Spotify.\n";
+/// Перед этой строкой `start.sh` устройство вывода уже выбрано, а плеер ещё не запущен.
+const ANCHOR: &str = "export APULSE_DIAG=0";
+/// Куда играет Soloist, когда его звук идёт через плагин.
+const DEVICE: &str = "APULSE_PLAYBACK_DEVICE=jarvis_spotify";
+
+/// Есть ли в прошивке петля ALSA. `root` пуст везде, кроме тестов.
+fn has_loop(root: &str) -> bool {
+    let module = std::fs::read_to_string(format!("{root}/proc/sys/kernel/osrelease"))
+        .is_ok_and(|v| Path::new(&format!("{root}/lib/modules/{}/kernel/sound/drivers/snd-aloop.ko", v.trim())).is_file());
+    module || Path::new(&format!("{root}/proc/asound/Loopback")).exists()
+}
+
+/// Играет ли запущенный Soloist в петлю: видно по его окружению.
+pub fn goes_through(env: &[u8]) -> bool {
+    env.split(|b| *b == 0).any(|v| v == DEVICE.as_bytes())
+}
+
+/// Приводит файлы Soloist к настройке «Приглушать музыку». Отвечает, должен ли он теперь играть в петлю;
+/// `None` — решать не нам: петлю настроили руками, в прошивке её нет или `start.sh` незнакомый.
+pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
+    let (conf, start) = (dir.join(SOLOIST_CONF), dir.join("start.sh"));
+    let script = std::fs::read_to_string(&start).ok()?;
+    let made = std::fs::read_to_string(&conf).ok();
+    if !duck {
+        match made {
+            None => {}
+            Some(text) if text.starts_with(OURS) => std::fs::remove_file(&conf).ok()?,
+            Some(_) => return None,
+        }
+        if let Some((before, rest)) = script.split_once(BLOCK_START)
+            && let Some((_, after)) = rest.split_once(BLOCK_END)
+        {
+            crate::setup::replace_script(&start, &format!("{before}{after}")).ok()?;
+        }
+        return Some(false);
+    }
+    if !has_loop(root) {
+        return None;
+    }
+    if !script.contains(SOLOIST_CONF) {
+        let at = script.lines().position(|l| l == ANCHOR)?;
+        let place: usize = script.split_inclusive('\n').take(at).map(str::len).sum();
+        let dir = dir.display().to_string();
+        let dir = dir.trim_end_matches('/');
+        let block = format!(
+            "{BLOCK_START}if [ -f {dir}/{SOLOIST_CONF} ]; then\n    \
+             [ -e {root}/proc/asound/Loopback ] || insmod /lib/modules/$(uname -r)/kernel/sound/drivers/snd-aloop.ko pcm_substreams=1 index=5 id=Loopback || true\n    \
+             if [ -e {root}/proc/asound/Loopback ]; then\n        \
+             export {DEVICE} ALSA_CONFIG_PATH=/usr/share/alsa/alsa.conf:{dir}/{SOLOIST_CONF}\n    fi\nfi\n{BLOCK_END}"
+        );
+        crate::setup::replace_script(&start, &format!("{}{block}{}", &script[..place], &script[place..])).ok()?;
+    }
+    if made.is_none() {
+        std::fs::write(&conf, format!("{OURS}{}", include_str!("../extras/soloist/jarvis-alsa.conf"))).ok()?;
+    }
+    Some(true)
+}
+
 /// Включён ли ретранслятор на этой колонке: Soloist настроен играть в loopback.
 /// Саму петлю загружает start.sh Soloist, иногда позже плагина (после перезагрузки):
 /// arecord до тех пор не открывается, и цикл в `spawn` пробует снова раз в секунду.
@@ -125,9 +187,14 @@ pub fn audible(buf: &[u8]) -> bool {
 /// отпускает его. Упавший `arecord` перезапускается.
 pub fn spawn(capture: Vec<String>, volume: Volume, aplay: Vec<String>, core: Core) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Петлю поднимает `start.sh`, иногда минутой позже: об одной и той же ошибке пишем один раз.
+        let mut told = String::new();
         loop {
-            if let Err(e) = run(&capture, &volume, &aplay, &core).await {
-                eprintln!("spotify-плагин: звук Spotify: {e}");
+            if let Err(e) = run(&capture, &volume, &aplay, &core).await
+                && told != e.to_string()
+            {
+                told = e.to_string();
+                eprintln!("spotify-плагин: звук Spotify: {told}");
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }

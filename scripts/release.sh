@@ -43,4 +43,6 @@ rm -rf dist/pkg
 SIZE=$(wc -c < dist/jarvis-plugin-arm64.zip | tr -d ' ')
 echo "dist/jarvis-plugin-arm64.zip: $SIZE байт"
 [ "$SIZE" -le "$LIMIT" ] || { echo "архив больше 4 МБ" >&2; exit 1; }
+# Без этого файла в релизе YaJarvis не обновляет плагин сам.
+(cd dist && shasum -a 256 jarvis-plugin-arm64.zip > SHA256SUMS)
 unzip -l dist/jarvis-plugin-arm64.zip

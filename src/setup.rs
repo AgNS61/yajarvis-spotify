@@ -136,7 +136,7 @@ enum Job {
     /// Папка Soloist.
     Update(PathBuf),
     Mend(PathBuf),
-    /// Запустить заново: прокси плеер узнаёт только при запуске.
+    /// Запустить заново: прокси и звуковой выход плеер узнаёт только при запуске.
     Reroute(PathBuf),
 }
 
@@ -232,7 +232,7 @@ impl Setup {
                 Job::Remove(script) => ("удалён", me.uninstall(script).await.map(|()| Stage::Removed)),
                 Job::Update(dir) => ("обновлён", me.upgrade(dir).await),
                 Job::Mend(dir) => ("запущен", me.repair(dir).await.map(|()| Stage::Done)),
-                Job::Reroute(dir) => ("перезапущен через VPN Джарвиса", me.restart(dir).await.map(|()| Stage::Idle)),
+                Job::Reroute(dir) => ("перезапущен с новыми настройками", me.restart(dir).await.map(|()| Stage::Idle)),
             };
             let _ = std::fs::remove_dir_all(&me.env.work);
             let stage = match result {
@@ -413,7 +413,7 @@ impl Setup {
     }
 
     async fn restart(&self, dir: &Path) -> Result<(), (String, String)> {
-        self.say("Перевожу Soloist на VPN Джарвиса");
+        self.say("Перезапускаю Soloist с новыми настройками");
         std::fs::create_dir_all(&self.env.work).map_err(|_| ("не удалось создать временную папку".to_string(), String::new()))?;
         self.script(&dir.join("start.sh")).await
     }
@@ -538,7 +538,7 @@ fn mend_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// Замена целиком: оборванная запись не должна оставить Soloist без `start.sh`. Внутри ключ, поэтому 0700.
-fn replace_script(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn replace_script(path: &Path, text: &str) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("sh.new");
     let _ = std::fs::remove_file(&tmp);

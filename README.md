@@ -92,30 +92,13 @@ Soloist занимает динамик целиком, и говорить по
 
 Громкость Spotify — это громкость самой колонки. Ползунок «Громкость музыки (YouTube и плагины)» на Spotify не действует.
 
-<details>
-<summary>Приглушать вместо паузы и играть на Bluetooth-колонке</summary>
+### Приглушать вместо паузы
 
-Звук Soloist можно пустить через YaJarvis. Тогда музыка тихо играет под голосом и идёт на Bluetooth-колонку и в группу колонок, как Яндекс Музыка. Нужен YaJarvis 0.11.9. Soloist играет в звуковую петлю ALSA (модуль ядра `snd-aloop`), плагин забирает звук оттуда и отдаёт YaJarvis.
+В настройках плагина включите **Приглушать музыку, а не ставить на паузу**. Тогда под голосом Джарвиса Spotify играет тише, а ещё идёт на Bluetooth-колонку и в группу колонок. Нужен YaJarvis 0.11.9.
 
-1. Скопируйте `extras/soloist/jarvis-alsa.conf` из репозитория на колонку в `/data/opt/soloist/jarvis-alsa.conf`.
-2. В `/data/opt/soloist/start.sh` перед строкой `export APULSE_DIAG=0` вставьте:
+Плагин сам пустит звук Soloist через YaJarvis и один раз перезапустит плеер, когда музыка не играет. Громкость Spotify тогда задаёт ползунок **Настройки → Звук → Громкость музыки (YouTube и плагины)**. Выключите настройку, и всё вернётся как было.
 
-```sh
-if [ -f /data/opt/soloist/jarvis-alsa.conf ]; then
-    [ -e /proc/asound/Loopback ] || insmod /lib/modules/$(uname -r)/kernel/sound/drivers/snd-aloop.ko pcm_substreams=1 index=5 id=Loopback || true
-    if [ -e /proc/asound/Loopback ]; then
-        export APULSE_PLAYBACK_DEVICE=jarvis_spotify ALSA_CONFIG_PATH=/usr/share/alsa/alsa.conf:/data/opt/soloist/jarvis-alsa.conf
-    fi
-fi
-```
-
-3. Перезагрузите колонку. В журнале YaJarvis появится строка «звук Spotify идёт через ядро».
-
-Если файл `jarvis-alsa.conf` остался у вас от версии 0.3.3 или старше, замените его новым: с прежним после части песен было около 20 секунд тишины.
-
-Громкость Spotify тогда задаёт ползунок **Настройки → Звук → Громкость музыки (YouTube и плагины)**. Пока плагин выключен, Spotify молчит. Чтобы вернуть прежний звук, удалите `jarvis-alsa.conf` и перезагрузите колонку. Переустановка Soloist перезаписывает `start.sh`: шаг 2 придётся повторить.
-
-</details>
+Если собираетесь отключить или удалить плагин, сначала выключите эту настройку: без плагина Spotify будет молчать.
 
 ## Известные ограничения
 

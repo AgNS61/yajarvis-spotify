@@ -57,6 +57,8 @@ mod harness {
         pub told: Vec<(String, Value)>,
         /// Что ядро отвечает на `network`: дорога в интернет. Ядро старше 0.11.8 такого вызова не знает.
         pub route: Value,
+        /// Настройки, с которыми плагин запущен.
+        pub settings: Value,
         replies: std::collections::HashMap<u64, Value>,
         /// События Soloist; `None` рвёт соединение.
         events: tokio::sync::mpsc::UnboundedSender<Option<String>>,
@@ -225,6 +227,7 @@ mod harness {
         for (k, v) in extra.as_object().unwrap() {
             settings[k] = v.clone();
         }
+        let all = settings.clone();
         write_frame(&mut stdin, &json!({"id":0,"method":"init","params":{"api":2,"info":{},"settings":settings}})).await.unwrap();
         let (events, rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(soloist_ws(listener, rx, solo.clone()));
@@ -234,7 +237,7 @@ mod harness {
             reply = read_frame(&mut stdout).await.unwrap();
         }
         let tools = reply["result"]["tools"].clone();
-        Plug { root, solo, child, stdin, stdout, tools, talking: false, level: None, ids: 0, told: vec![], route: json!(null), replies: Default::default(), events }
+        Plug { root, solo, child, stdin, stdout, tools, talking: false, level: None, ids: 0, told: vec![], route: json!(null), settings: all, replies: Default::default(), events }
     }
 
     impl Plug {
@@ -321,13 +324,23 @@ mod harness {
             let proc = proc.display();
             let script = format!(
                 "{start}\necho \"$ALL_PROXY\" >> '{solo}/starts'\npid=$((4000 + $(wc -l < '{solo}/starts')))\nmkdir -p '{proc}'/$pid\n\
-                 printf 'PATH=/bin\\0ALL_PROXY=%s\\0SOLOIST_DMIX_FIX=%s\\0' \"$ALL_PROXY\" \"$SOLOIST_DMIX_FIX\" > '{proc}'/$pid/environ\necho $pid > '{solo}/data/soloist.pid'\n"
+                 printf 'PATH=/bin\\0ALL_PROXY=%s\\0APULSE_PLAYBACK_DEVICE=%s\\0' \"$ALL_PROXY\" \"$APULSE_PLAYBACK_DEVICE\" > '{proc}'/$pid/environ\necho $pid > '{solo}/data/soloist.pid'\n"
             );
             std::fs::write(self.solo.join("start.sh"), script).unwrap();
         }
         /// С каким `ALL_PROXY` плагин запускал Soloist.
         pub fn starts(&self) -> Vec<String> {
             std::fs::read_to_string(self.solo.join("starts")).unwrap_or_default().lines().map(String::from).collect()
+        }
+        /// Куда сейчас играет Soloist: `APULSE_PLAYBACK_DEVICE` из его окружения.
+        pub fn plays_into(&self) -> String {
+            let pid = std::fs::read_to_string(self.solo.join("data/soloist.pid")).unwrap();
+            let env = std::fs::read_to_string(self.root.join("sys/proc").join(pid.trim()).join("environ")).unwrap();
+            env.split('\0').find_map(|v| v.strip_prefix("APULSE_PLAYBACK_DEVICE=")).unwrap_or("").to_string()
+        }
+        /// В прошивке есть звуковая петля ALSA.
+        pub fn has_loop(&self) {
+            std::fs::create_dir_all(self.root.join("sys/proc/asound/Loopback")).unwrap();
         }
         /// Soloist перезапускают.
         pub fn hang_up(&self) {
@@ -1441,8 +1454,9 @@ fn settings_json_is_valid_manifest() {
     // Право нужно, чтобы сообщать ядру «играет Spotify»; сам звук через ядро не идёт.
     assert_eq!(m["permissions"], json!(["music.pcm", "dialog", "network"]));
     assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools", "events"]));
-    // Настраивать нечего: вход и ключи — в мастере, который открывает кнопка карточки.
-    assert_eq!(m["settings"], json!([]));
+    // Вход и ключи — в мастере, который открывает кнопка карточки. Здесь один переключатель, и по умолчанию он выключен.
+    let settings = m["settings"].as_array().unwrap();
+    assert_eq!((settings.len(), &settings[0]["key"], &settings[0]["type"], &settings[0]["default"]), (1, &json!("duck"), &json!("bool"), &json!(false)));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
     assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));
@@ -1963,5 +1977,53 @@ async fn album_is_not_a_song_of_the_same_name() {
     // Такого альбома нет: лучше песня, чем ничего.
     let r = p.music("play", json!({"query": "альбом Небо"})).await;
     assert_eq!(r["value"]["ID"], "spotify:track:sky", "{r}");
+    p.finish().await;
+}
+
+/// Настройка «приглушать, а не ставить на паузу»: плагин сам пускает звук Soloist через петлю, а выключат — возвращает.
+#[tokio::test(flavor = "current_thread")]
+async fn ducking_is_one_switch() {
+    let mut p = harness::start("duck", None).await;
+    p.boot_soloist("export APULSE_DIAG=0");
+    p.has_loop();
+    let before = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
+    p.listen(4000).await;
+    assert!(p.starts().is_empty() && !p.solo.join("jarvis-alsa.conf").exists(), "по умолчанию ничего не меняется");
+    let mut on = p.settings.clone();
+    on["duck"] = json!(true);
+    p.playing();
+    p.call("configure", on.clone()).await;
+    p.listen(4000).await;
+    assert!(p.starts().is_empty(), "музыка играет");
+    p.now("{}", "paused", 1000);
+    p.listen(5000).await;
+    assert_eq!((p.starts().len(), p.plays_into().as_str()), (1, "jarvis_spotify"));
+    assert!(std::fs::read_to_string(p.solo.join("jarvis-alsa.conf")).unwrap().contains("hw:Loopback,0,0"));
+    let start = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
+    assert_eq!(start.matches("jarvis-alsa.conf").count(), 2, "{start}");
+    on["duck"] = json!(false);
+    p.call("configure", on).await;
+    p.listen(5000).await;
+    assert_eq!((p.starts().len(), p.plays_into().as_str()), (2, ""));
+    assert!(!p.solo.join("jarvis-alsa.conf").exists());
+    assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), before, "start.sh прежний");
+    p.finish().await;
+}
+
+/// Петлю настроили руками по инструкции: выключенная настройка её не трогает. А без петли в прошивке не делаем ничего.
+#[tokio::test(flavor = "current_thread")]
+async fn handmade_loop_is_kept_and_firmware_without_it_is_left_alone() {
+    let mut p = harness::start("handmade", None).await;
+    p.boot_soloist("export APULSE_PLAYBACK_DEVICE=jarvis_spotify");
+    std::fs::write(p.solo.join("jarvis-alsa.conf"), "pcm hw:Loopback,0,0").unwrap();
+    p.listen(4500).await;
+    assert_eq!(std::fs::read_to_string(p.solo.join("jarvis-alsa.conf")).unwrap(), "pcm hw:Loopback,0,0");
+    assert!(p.starts().is_empty());
+    p.finish().await;
+
+    let mut p = harness::start_with("noloop", None, json!({"duck": true})).await;
+    p.boot_soloist("export APULSE_DIAG=0");
+    p.listen(4500).await;
+    assert!(p.starts().is_empty() && !p.solo.join("jarvis-alsa.conf").exists());
     p.finish().await;
 }

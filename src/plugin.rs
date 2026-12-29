@@ -7,7 +7,7 @@ use crate::login::{self, Login, OnChange, Player};
 use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::net::{self, Route};
 use crate::pick::Kind;
-use crate::relay::Relay;
+use crate::proxy::Proxy;
 use crate::setup::{self, Setup};
 use crate::soloist::{Op, Reach, Soloist, SpotState, WS_ADDR};
 use crate::speaker::Speaker;
@@ -110,7 +110,7 @@ const QUEUE_LIST: &str = "Spotify не умеет ставить в очеред
 const UNKNOWN: &str = "Spotify: неизвестная команда.";
 /// Рабочий каталог плагина: здесь лежат `token.json` и `creds.json`.
 const DATA_DIR: &str = ".";
-/// Адрес местного прокси для Soloist (`relay.rs`).
+/// Адрес местного прокси для Soloist (`proxy.rs`).
 const PROXY_FILE: &str = "proxy.json";
 const GUIDE_EVERY: Duration = Duration::from_secs(3);
 /// Столько раз перезапускаем Soloist ради прокси, если его `start.sh` окружение не передаёт.
@@ -1326,17 +1326,17 @@ async fn watch_soloist(state: Arc<Mutex<Shared>>, addr: String, core: HostLink, 
 async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, proc: PathBuf) {
     let file = PathBuf::from(DATA_DIR).join(PROXY_FILE);
     let mut road = net::road();
-    let mut relay: Option<Relay> = None;
+    let mut proxy: Option<Proxy> = None;
     let mut tries = 0;
     loop {
         let vpn = matches!(*road.borrow_and_update(), Some(Route::Vpn { .. }));
         let env = login.soloist_env(&proc);
         let uses = |url: &str| env.as_ref().is_some_and(|e| e.split(|b| *b == 0).any(|v| v.strip_prefix(b"ALL_PROXY=") == Some(url.as_bytes())));
         // VPN могли выключить, пока плагин обновляли, а Soloist ещё ходит через прокси.
-        if relay.is_none() && (vpn || crate::relay::saved(&file).is_some_and(|url| uses(&url))) {
-            relay = Relay::open(&file, net::road()).await.inspect_err(|e| eprintln!("spotify-плагин: прокси для Soloist не открылся: {e}")).ok();
+        if proxy.is_none() && (vpn || crate::proxy::saved(&file).is_some_and(|url| uses(&url))) {
+            proxy = Proxy::open(&file, net::road()).await.inspect_err(|e| eprintln!("spotify-плагин: прокси для Soloist не открылся: {e}")).ok();
         }
-        if let Some(r) = &relay {
+        if let Some(r) = &proxy {
             login.soloist_via(vpn.then(|| r.url.clone()));
             if uses(&r.url) {
                 tries = 0;

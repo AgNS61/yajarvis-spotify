@@ -18,13 +18,13 @@ const USER: &str = "soloist";
 const HELLO: Duration = Duration::from_secs(10);
 const REACH: Duration = Duration::from_secs(20);
 
-pub struct Relay {
+pub struct Proxy {
     /// Для `ALL_PROXY`. `socks5h`: имена серверов разбирает прокси, а не плеер.
     pub url: String,
     task: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for Relay {
+impl Drop for Proxy {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -44,9 +44,9 @@ pub fn saved(file: &Path) -> Option<String> {
     read(file).map(|(port, pass)| url(port, &pass))
 }
 
-impl Relay {
+impl Proxy {
     /// Порт и пароль прежние: Soloist работает дольше плагина и помнит старый адрес.
-    pub async fn open(file: &Path, road: Road) -> io::Result<Relay> {
+    pub async fn open(file: &Path, road: Road) -> io::Result<Proxy> {
         let (port, pass) = read(file).unwrap_or_else(|| (0, crate::login::random_hex(16)));
         let listener = match TcpListener::bind(("127.0.0.1", port as u16)).await {
             Ok(l) => l,
@@ -67,7 +67,7 @@ impl Relay {
                 }
             }
         });
-        Ok(Relay { url, task })
+        Ok(Proxy { url, task })
     }
 }
 

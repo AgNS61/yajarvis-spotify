@@ -3,7 +3,7 @@
 mod vpn;
 
 use spotify_core::net::{Road, Route};
-use spotify_core::relay::Relay;
+use spotify_core::proxy::Proxy;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use vpn::Vpn;
 
 fn file(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("spotify-relay-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("spotify-proxy-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("proxy.json")
@@ -75,7 +75,7 @@ async fn goes_straight_without_the_vpn() {
     let echo = echo().await;
     let port = echo.rsplit(':').next().unwrap().parse().unwrap();
     let (_tx, rx) = road(Route::Direct);
-    let r = Relay::open(&file("direct"), rx).await.unwrap();
+    let r = Proxy::open(&file("direct"), rx).await.unwrap();
     assert!(says(&mut dial(&r.url, "localhost", port).await.unwrap()).await);
     assert!(says(&mut dial(&r.url, "127.0.0.1", port).await.unwrap()).await);
 }
@@ -85,7 +85,7 @@ async fn goes_straight_without_the_vpn() {
 async fn goes_through_the_vpn_by_name() {
     let vpn = Vpn::start(echo().await).await;
     let (_tx, rx) = road(Route::parse(&vpn.route()));
-    let r = Relay::open(&file("vpn"), rx).await.unwrap();
+    let r = Proxy::open(&file("vpn"), rx).await.unwrap();
     assert!(says(&mut dial(&r.url, "audio.spotify.test", 443).await.unwrap()).await);
     assert_eq!(vpn.asked(), ["audio.spotify.test:443"]);
 }
@@ -95,7 +95,7 @@ async fn goes_through_the_vpn_by_name() {
 async fn broken_vpn_is_not_bypassed() {
     let port = echo().await.rsplit(':').next().unwrap().parse().unwrap();
     let (_tx, rx) = road(Route::Blocked("плагин VPN запускается".into()));
-    let r = Relay::open(&file("blocked"), rx).await.unwrap();
+    let r = Proxy::open(&file("blocked"), rx).await.unwrap();
     assert_eq!(dial(&r.url, "localhost", port).await.err(), Some("отказ"));
 }
 
@@ -103,7 +103,7 @@ async fn broken_vpn_is_not_bypassed() {
 async fn stranger_without_the_password_is_refused() {
     let port = echo().await.rsplit(':').next().unwrap().parse().unwrap();
     let (_tx, rx) = road(Route::Direct);
-    let r = Relay::open(&file("stranger"), rx).await.unwrap();
+    let r = Proxy::open(&file("stranger"), rx).await.unwrap();
     let at = r.url.split_once('@').unwrap().1;
     assert_eq!(dial(&format!("socks5h://soloist:guess@{at}"), "localhost", port).await.err(), Some("пароль не подошёл"));
 }
@@ -115,7 +115,7 @@ async fn new_road_closes_old_connections() {
     let port = to.rsplit(':').next().unwrap().parse().unwrap();
     let vpn = Vpn::start(to).await;
     let (tx, rx) = road(Route::Direct);
-    let r = Relay::open(&file("switch"), rx).await.unwrap();
+    let r = Proxy::open(&file("switch"), rx).await.unwrap();
     let mut old = dial(&r.url, "localhost", port).await.unwrap();
     assert!(says(&mut old).await);
     // Ядро повторило то же самое: рвать нечего.
@@ -133,18 +133,18 @@ async fn new_road_closes_old_connections() {
 #[tokio::test(flavor = "current_thread")]
 async fn address_survives_a_restart() {
     let f = file("restart");
-    assert_eq!(spotify_core::relay::saved(&f), None);
+    assert_eq!(spotify_core::proxy::saved(&f), None);
     let (_tx, rx) = road(Route::Direct);
-    let first = Relay::open(&f, rx.clone()).await.unwrap();
+    let first = Proxy::open(&f, rx.clone()).await.unwrap();
     let url = first.url.clone();
     drop(first);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(spotify_core::relay::saved(&f), Some(url.clone()));
-    let second = Relay::open(&f, rx.clone()).await.unwrap();
+    assert_eq!(spotify_core::proxy::saved(&f), Some(url.clone()));
+    let second = Proxy::open(&f, rx.clone()).await.unwrap();
     assert_eq!(second.url, url);
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
     // Порт занял кто-то другой: берём новый.
-    let third = Relay::open(&f, rx).await.unwrap();
+    let third = Proxy::open(&f, rx).await.unwrap();
     assert_ne!(third.url, url);
 }

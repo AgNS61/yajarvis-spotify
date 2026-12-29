@@ -308,8 +308,43 @@ struct Output<'a> {
     local: Option<Local>,
 }
 
+/// Системный `aplay`. Общий микшер Яндекса не чистит место убитого плеера: следующий звук виснет, и колонка
+/// молчит. Поэтому `aplay` не убиваем и держим в своей группе процессов: ядро, перезапускаясь, убивает
+/// плагин вместе с его группой.
+struct Player(tokio::process::Child);
+
+impl Player {
+    fn start(command: &mut tokio::process::Command) -> std::io::Result<Self> {
+        command.process_group(0);
+        // Плагин убили: обычно хватает конца входа, но зависший `aplay` его не заметит.
+        #[cfg(target_os = "linux")]
+        // SAFETY: между fork и exec только один системный вызов, память не выделяется.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGINT as libc::c_ulong);
+                Ok(())
+            })
+        };
+        command.spawn().map(Self)
+    }
+
+    /// По SIGINT `aplay` корректно отцепляется от микшера.
+    fn interrupt(&self) {
+        if let Some(pid) = self.0.id() {
+            // SAFETY: обычный системный вызов, память не затрагивается.
+            unsafe { libc::kill(pid as i32, libc::SIGINT) };
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.interrupt();
+    }
+}
+
 struct Local {
-    child: tokio::process::Child,
+    child: Player,
     input: tokio::process::ChildStdin,
     device: Option<String>,
 }
@@ -359,15 +394,15 @@ impl<'a> Output<'a> {
             return Ok(());
         }
         if self.local.is_none() {
-            let mut child = tokio::process::Command::new(&self.aplay[0])
-                .args(&self.aplay[1..])
-                .args(["-D", self.device.as_deref().unwrap_or("default")])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-            let input = child.stdin.take().ok_or_else(|| std::io::Error::other("нет входа aplay"))?;
+            let mut child = Player::start(
+                tokio::process::Command::new(&self.aplay[0])
+                    .args(&self.aplay[1..])
+                    .args(["-D", self.device.as_deref().unwrap_or("default")])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            )?;
+            let input = child.0.stdin.take().ok_or_else(|| std::io::Error::other("нет входа aplay"))?;
             self.local = Some(Local { child, input, device: self.device.clone() });
         }
         let Some(local) = self.local.as_mut() else { return Ok(()) };
@@ -392,14 +427,10 @@ impl<'a> Output<'a> {
         let Some(Local { mut child, input, .. }) = self.local.take() else { return };
         // Конец входа: aplay доигрывает принятое и выходит сам.
         drop(input);
-        if tokio::time::timeout(Duration::from_secs(1), child.wait()).await.is_err() {
-            // Завис — SIGINT, по нему aplay корректно отцепляется от микшера.
-            if let Some(pid) = child.id() {
-                // SAFETY: обычный системный вызов, память не затрагивается.
-                unsafe { libc::kill(pid as i32, libc::SIGINT) };
-            }
-            if tokio::time::timeout(Duration::from_secs(1), child.wait()).await.is_err() {
-                let _ = child.kill().await;
+        if tokio::time::timeout(Duration::from_secs(1), child.0.wait()).await.is_err() {
+            child.interrupt();
+            if tokio::time::timeout(Duration::from_secs(1), child.0.wait()).await.is_err() {
+                let _ = child.0.kill().await;
             }
         }
     }

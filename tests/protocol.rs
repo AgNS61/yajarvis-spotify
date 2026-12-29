@@ -214,6 +214,7 @@ mod harness {
         let mut child = Command::new(env!("CARGO_BIN_EXE_spotify-plugin"))
             .current_dir(&data)
             .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -421,6 +422,13 @@ mod harness {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             self.log()
+        }
+        /// Перезапуск ядра: оно убивает плагин вместе со всей его группой процессов.
+        pub async fn killed(mut self) {
+            // SAFETY: обычный системный вызов, группу процессов создали мы сами.
+            unsafe { libc::killpg(self.child.id().unwrap() as i32, libc::SIGKILL) };
+            let _ = self.child.wait().await;
+            let _ = std::fs::remove_dir_all(&self.root);
         }
         pub async fn finish(mut self) {
             self.send("shutdown", json!(null)).await;
@@ -2108,4 +2116,25 @@ async fn music_stays_quiet_while_alice_speaks() {
     p.finish().await;
     let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
     let _ = std::fs::remove_file(capture);
+}
+
+/// Микшер Яндекса не чистит место убитого плеера: следующий звук виснет, колонка молчит. Поэтому `aplay`
+/// заканчивает сам, даже когда ядро убивает плагин со всей его группой процессов.
+#[tokio::test(flavor = "current_thread")]
+async fn player_leaves_the_mixer_when_the_plugin_is_killed() {
+    let dir = std::env::temp_dir().join(format!("spotify-killed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (capture, aplay) = (dir.join("capture.sh"), dir.join("aplay.sh"));
+    std::fs::write(&capture, "while :; do head -c 3840 /dev/zero | tr '\\0' '\\20'; sleep 0.02; done\n").unwrap();
+    std::fs::write(&aplay, "trap : INT\necho > \"$0.plays\"\ncat > /dev/null\necho > \"$0.left\"\n").unwrap();
+    let env = [("JARVIS_SPOTIFY_CAPTURE", format!("sh {}", capture.display())), ("JARVIS_SPOTIFY_APLAY", format!("sh {}", aplay.display()))];
+    let mut p = harness::start_env("killed", None, json!({}), &env).await;
+    p.playing();
+    p.listen(1500).await;
+    assert!(dir.join("aplay.sh.plays").exists());
+    assert!(!dir.join("aplay.sh.left").exists());
+    p.killed().await;
+    ms(1000).await;
+    assert!(dir.join("aplay.sh.left").exists(), "aplay убит и не отцепился от микшера");
+    let _ = std::fs::remove_dir_all(dir);
 }

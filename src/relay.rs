@@ -61,7 +61,7 @@ pub fn capture_command() -> Vec<String> {
 }
 
 /// Первая строка файла, который положил плагин: такой он потом и убирает сам, а настроенный руками не трогает.
-const OURS: &str = "# Создан плагином Spotify для YaJarvis: настройка «Приглушать музыку».\n";
+const OURS: &str = "# Создан плагином Spotify для YaJarvis: приглушение музыки под голосом.\n";
 const BLOCK_START: &str = "# Плагин Spotify для YaJarvis: звук через петлю ALSA.\n";
 const BLOCK_END: &str = "# Конец вставки плагина Spotify.\n";
 /// Перед этой строкой `start.sh` устройство вывода уже выбрано, а плеер ещё не запущен.
@@ -81,10 +81,14 @@ fn has_loop(root: &str) -> bool {
 /// динамик под голосом Алисы.
 const QUIET_BRIDGE: [&str; 2] = ["APULSE_YIELD_PATH=/tmp/soloist.yield.disabled", "SOLOIST_DUCK_PATH=/tmp/soloist_duck.disabled"];
 
+/// Есть ли в окружении процесса такая строка `ИМЯ=значение`.
+pub fn has_var(env: &[u8], var: &str) -> bool {
+    env.split(|b| *b == 0).any(|v| v == var.as_bytes())
+}
+
 /// Запущен ли Soloist так, как нужно: `on` — играет в петлю. Видно по его окружению.
 pub fn fits(env: &[u8], on: bool) -> bool {
-    let has = |want: &str| env.split(|b| *b == 0).any(|v| v == want.as_bytes());
-    if on { has(DEVICE) && QUIET_BRIDGE.iter().all(|v| has(v)) } else { !has(DEVICE) }
+    if on { has_var(env, DEVICE) && QUIET_BRIDGE.iter().all(|v| has_var(env, v)) } else { !has_var(env, DEVICE) }
 }
 
 /// Вставка плагина в `start.sh`: что до неё, она сама и что после.
@@ -94,7 +98,7 @@ fn split_block(script: &str) -> Option<(&str, &str, &str)> {
     Some((&script[..start], &script[start..end], &script[end..]))
 }
 
-/// Приводит файлы Soloist к настройке «Приглушать музыку». Отвечает, должен ли он теперь играть в петлю;
+/// Приводит файлы Soloist к настройке: приглушать музыку или ставить на паузу. Отвечает, должен ли он теперь играть в петлю;
 /// `None` — решать не нам: петлю настроили руками, в прошивке её нет или `start.sh` незнакомый.
 pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
     let (conf, start) = (dir.join(SOLOIST_CONF), dir.join("start.sh"));

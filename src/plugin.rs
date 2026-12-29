@@ -114,6 +114,8 @@ const DATA_DIR: &str = ".";
 /// Адрес местного прокси для Soloist (`proxy.rs`).
 const PROXY_FILE: &str = "proxy.json";
 const GUIDE_EVERY: Duration = Duration::from_secs(3);
+/// Сколько ждать Soloist, когда плагин удаляют.
+const RELEASE_FOR: Duration = Duration::from_secs(5);
 /// Столько раз перезапускаем Soloist ради прокси, если его `start.sh` окружение не передаёт.
 const GUIDE_TRIES: u8 = 2;
 
@@ -163,7 +165,7 @@ impl Ctx {
         let dir = keys::soloist_dir(settings);
         let (keys, _) = Keys::resolve_full(settings, Path::new(&dir), Path::new(DATA_DIR));
         let soloist = soloist.unwrap_or_else(|| Arc::new(Soloist::new(&dir)));
-        let duck = settings.get("duck").and_then(Value::as_bool).unwrap_or(false);
+        let duck = !settings.get("pause").and_then(Value::as_bool).unwrap_or(false);
         Ctx { keys, soloist, store: Path::new(DATA_DIR).join(keys::TOKEN_FILE), dir: dir.into(), duck }
     }
 
@@ -1369,7 +1371,7 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
         let sh = state.lock().unwrap().clone();
         let vpn = matches!(*road.borrow_and_update(), Some(Route::Vpn { .. }));
         let env = login.soloist_env(&proc);
-        let uses = |url: &str| env.as_ref().is_some_and(|e| e.split(|b| *b == 0).any(|v| v.strip_prefix(b"ALL_PROXY=") == Some(url.as_bytes())));
+        let uses = |url: &str| env.as_ref().is_some_and(|e| relay::has_var(e, &format!("ALL_PROXY={url}")));
         // VPN могли выключить, пока плагин обновляли, а Soloist ещё ходит через прокси.
         if proxy.is_none() && (vpn || crate::proxy::saved(&file).is_some_and(|url| uses(&url))) {
             proxy = Proxy::open(&file, net::road()).await.inspect_err(|e| eprintln!("spotify-плагин: прокси для Soloist не открылся: {e}")).ok();
@@ -1510,6 +1512,10 @@ pub struct SpotifyPlugin {
     server: Mutex<Option<(u16, tokio::task::JoinHandle<()>)>>,
     core: Option<HostLink>,
     watch: Option<tokio::task::JoinHandle<()>>,
+    /// Следит, как запущен Soloist: через VPN ли он ходит и куда играет.
+    guide: Option<tokio::task::JoinHandle<()>>,
+    /// Корень файловой системы; не пуст только в тестах.
+    root: String,
 }
 
 /// Дольше ядро звук не держит: оно само ждёт колонку до 3 с.
@@ -1566,6 +1572,24 @@ async fn mind_alice(speaker: Arc<Speaker>, level: Arc<tokio::sync::watch::Sender
     }
 }
 
+/// Плагин удаляют, а Soloist остаётся: дальше он играет сам, без петли и прокси, которые держал плагин.
+async fn release_soloist(dir: &std::path::Path, root: &str, login: &Login) {
+    let env = login.soloist_env(&PathBuf::from(format!("{root}/proc"))).unwrap_or_default();
+    let looped = relay::arrange(dir, root, false) == Some(false) && !relay::fits(&env, false);
+    let proxied = crate::proxy::saved(&PathBuf::from(DATA_DIR).join(PROXY_FILE)).is_some_and(|url| relay::has_var(&env, &format!("ALL_PROXY={url}")));
+    if looped || proxied {
+        login.soloist_via(None);
+        login.restart_soloist();
+        // Не успеет — `start.sh` закончит и без плагина: у него своя группа процессов.
+        let done = async {
+            while login.soloist_changing() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let _ = tokio::time::timeout(RELEASE_FOR, done).await;
+    }
+}
+
 impl SpotifyPlugin {
     /// `core` — связь с ядром; без неё плагин только отвечает.
     pub fn new(settings: &Map<String, Value>, core: Option<HostLink>) -> Self {
@@ -1597,9 +1621,9 @@ impl SpotifyPlugin {
         let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core, login.clone())));
         if let Some(core) = core.clone() {
             tokio::spawn(net::follow(core.clone()));
-            tokio::spawn(guide_soloist(state.clone(), login.clone(), root.to_string(), core));
         }
-        let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch };
+        let guide = core.clone().map(|core| tokio::spawn(guide_soloist(state.clone(), login.clone(), root.to_string(), core)));
+        let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch, guide, root: root.to_string() };
         p.apply(settings, true);
         p
     }
@@ -1696,7 +1720,10 @@ impl Plugin for SpotifyPlugin {
         if method == "event" {
             sh.dialog(params["type"].as_str().unwrap_or(""));
         }
-        let (login, core) = (self.login.clone(), self.core.clone());
+        if method == "uninstall" && let Some(h) = &self.guide {
+            h.abort();
+        }
+        let (login, core, root) = (self.login.clone(), self.core.clone(), self.root.clone());
         let action = params.get("action").and_then(Value::as_str).unwrap_or("").to_string();
         let url = if method == "panel.action" && action == "login" { self.open_login() } else { None };
         Box::pin(async move {
@@ -1733,6 +1760,11 @@ impl Plugin for SpotifyPlugin {
                     let text = params.as_str().unwrap_or("");
                     let r = tokio::time::timeout(COMMAND_BUDGET, sh.command(text)).await.ok().flatten();
                     Ok(r.unwrap_or(Value::Null))
+                }
+                // Ядро ждёт уборки 6 секунд.
+                "uninstall" => {
+                    release_soloist(&sh.ctx.dir, &root, &login).await;
+                    Ok(Value::Null)
                 }
                 _ => Ok(Value::Null),
             }

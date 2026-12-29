@@ -1464,16 +1464,16 @@ async fn logged_out_names_the_device_from_settings() {
 fn settings_json_is_valid_manifest() {
     let m: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
     for (k, v) in [("id", "spotify"), ("name", "Spotify"), ("kind", "rust"), ("arch", "arm64"), ("category", "media"),
-        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.11.3"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
+        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.11.9"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
         assert_eq!(m[k], v, "{k}");
     }
     assert_eq!(m["api"], 2);
-    // Право нужно, чтобы сообщать ядру «играет Spotify»; сам звук через ядро не идёт.
+    // `music.pcm`: через него идёт звук, и им же плагин сообщает ядру «играет Spotify».
     assert_eq!(m["permissions"], json!(["music.pcm", "dialog", "network"]));
     assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools", "events"]));
     // Вход и ключи — в мастере, который открывает кнопка карточки. Здесь один переключатель, и по умолчанию он выключен.
     let settings = m["settings"].as_array().unwrap();
-    assert_eq!((settings.len(), &settings[0]["key"], &settings[0]["type"], &settings[0]["default"]), (1, &json!("duck"), &json!("bool"), &json!(false)));
+    assert_eq!((settings.len(), &settings[0]["key"], &settings[0]["type"], &settings[0]["default"]), (1, &json!("pause"), &json!("bool"), &json!(false)));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
     assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));
@@ -1997,19 +1997,15 @@ async fn album_is_not_a_song_of_the_same_name() {
     p.finish().await;
 }
 
-/// Настройка «приглушать, а не ставить на паузу»: плагин сам пускает звук Soloist через петлю, а выключат — возвращает.
+/// Под голосом музыка тише, а не на паузе: плагин сам пускает звук Soloist через петлю. Кому нужна пауза, включает
+/// её в настройках, и всё возвращается как было.
 #[tokio::test(flavor = "current_thread")]
-async fn ducking_is_one_switch() {
+async fn music_is_ducked_unless_pause_is_chosen() {
     let mut p = harness::start("duck", None).await;
     p.boot_soloist("export APULSE_DIAG=0");
     p.has_loop();
     let before = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
-    p.listen(4000).await;
-    assert!(p.starts().is_empty() && !p.solo.join("jarvis-alsa.conf").exists(), "по умолчанию ничего не меняется");
-    let mut on = p.settings.clone();
-    on["duck"] = json!(true);
     p.playing();
-    p.call("configure", on.clone()).await;
     p.listen(4000).await;
     assert!(p.starts().is_empty(), "музыка играет");
     p.now("{}", "paused", 1000);
@@ -2027,8 +2023,9 @@ async fn ducking_is_one_switch() {
     std::fs::write(p.solo.join("start.sh"), old).unwrap();
     p.listen(4000).await;
     assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), start);
-    on["duck"] = json!(false);
-    p.call("configure", on).await;
+    let mut pause = p.settings.clone();
+    pause["pause"] = json!(true);
+    p.call("configure", pause).await;
     p.listen(5000).await;
     assert_eq!((p.starts().len(), p.plays_into().as_str()), (2, ""));
     assert!(!p.solo.join("jarvis-alsa.conf").exists());
@@ -2036,7 +2033,43 @@ async fn ducking_is_one_switch() {
     p.finish().await;
 }
 
-/// Петлю настроили руками по инструкции: выключенная настройка её не трогает. А без петли в прошивке не делаем ничего.
+/// Плагин удаляют, а Soloist остаётся: без плагина петлю никто не слушает, а прокси не работает. Перед удалением
+/// плагин возвращает всё как было, и Spotify играет сам.
+#[tokio::test(flavor = "current_thread")]
+async fn soloist_plays_on_its_own_after_the_plugin_is_removed() {
+    let mut p = harness::start("removed", None).await;
+    p.boot_soloist("export APULSE_DIAG=0");
+    p.has_loop();
+    let before = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
+    p.route = vpn::Vpn::start("127.0.0.1:9".into()).await.route();
+    p.now("{}", "paused", 1000);
+    p.listen(7000).await;
+    assert_eq!(p.plays_into(), "jarvis_spotify");
+    assert!(p.soloist_env("ALL_PROXY").starts_with("socks5h://"), "{:?}", p.starts());
+    let starts = p.starts().len();
+    p.call("uninstall", json!(null)).await;
+    assert_eq!((p.starts().len(), p.plays_into().as_str(), p.soloist_env("ALL_PROXY").as_str()), (starts + 1, "", ""));
+    assert!(!p.solo.join("jarvis-alsa.conf").exists());
+    assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), before, "start.sh прежний");
+    // И до самого конца ничего не меняет обратно.
+    p.listen(4000).await;
+    assert_eq!((p.starts().len(), p.plays_into().as_str()), (starts + 1, ""));
+    p.finish().await;
+}
+
+/// Soloist и так играет сам: перед удалением плагина его незачем прерывать.
+#[tokio::test(flavor = "current_thread")]
+async fn removing_the_plugin_leaves_an_untouched_soloist_alone() {
+    let mut p = harness::start_with("removed-plain", None, json!({"pause": true})).await;
+    p.boot_soloist("export APULSE_DIAG=0");
+    p.has_loop();
+    p.playing();
+    p.call("uninstall", json!(null)).await;
+    assert!(p.starts().is_empty());
+    p.finish().await;
+}
+
+/// Петлю настроили руками по инструкции: плагин её не трогает. А без петли в прошивке не делаем ничего.
 #[tokio::test(flavor = "current_thread")]
 async fn handmade_loop_is_kept_and_firmware_without_it_is_left_alone() {
     let mut p = harness::start("handmade", None).await;
@@ -2047,7 +2080,7 @@ async fn handmade_loop_is_kept_and_firmware_without_it_is_left_alone() {
     assert!(p.starts().is_empty());
     p.finish().await;
 
-    let mut p = harness::start_with("noloop", None, json!({"duck": true})).await;
+    let mut p = harness::start("noloop", None).await;
     p.boot_soloist("export APULSE_DIAG=0");
     p.listen(4500).await;
     assert!(p.starts().is_empty() && !p.solo.join("jarvis-alsa.conf").exists());

@@ -1210,11 +1210,16 @@ impl Login {
 
     /// Окружение запущенного Soloist. `None` — не запущен или прямо сейчас ставится и меняется.
     pub fn soloist_env(&self, proc: &std::path::Path) -> Option<Vec<u8>> {
-        if matches!(self.setup.stage(), Stage::Running(_)) {
+        if self.soloist_changing() {
             return None;
         }
         let pid = std::fs::read_to_string(self.soloist_file("data/soloist.pid")).ok()?;
         std::fs::read(proc.join(pid.trim()).join("environ")).ok()
+    }
+
+    /// Soloist прямо сейчас ставится, меняется или перезапускается.
+    pub fn soloist_changing(&self) -> bool {
+        matches!(self.setup.stage(), Stage::Running(_))
     }
 
     /// Запустить Soloist заново, чтобы он узнал прокси.

@@ -103,6 +103,7 @@ const NO_LIKES: &str = "В любимом Spotify пока пусто: пост�
 const WHICH_PLAYLIST: &str = "Какой плейлист включить в Spotify? Назовите его.";
 const PLAYLISTS_TOOL: &str = "spotify_playlists";
 const SHUFFLE_TOOL: &str = "spotify_shuffle";
+const RESUME_TOOL: &str = "spotify_resume";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
 const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
 const LOGGED_OUT_PREFIX: &str = "Spotify на колонке не в сети: откройте Spotify на телефоне и выберите ";
@@ -232,6 +233,8 @@ struct Flags {
     asked: u64,
     /// Когда ядро последний раз просило что-то включить.
     core_asked: Option<Instant>,
+    /// Когда «включи спотифай» продолжило музыку и какую.
+    opened: Option<(Plan, Instant)>,
     /// Что и когда плагин включил сам, по фразе.
     by_phrase: Option<(String, Instant)>,
 }
@@ -1058,6 +1061,10 @@ impl Shared {
                 let title = self.shelf.lock().unwrap().title(&query).unwrap_or_default();
                 self.start(Plan::new(query, title, None)).await.map(Plan::track)
             }
+            // «Включи спотифай» модель иногда понимает сразу двумя способами: музыка уже продолжилась.
+            Req::Play { query } if music::want_of(&query) == Want::Music && self.just_opened().is_some() => {
+                Ok(self.just_opened().map_or(Value::Null, Plan::track))
+            }
             Req::Play { query } => match self.plan_words(&query).await {
                 Ok(p) => self.start_once(p).await.map(Plan::track),
                 Err(e) => Err(e),
@@ -1273,10 +1280,20 @@ impl Shared {
         }
     }
 
+    /// Ядро только что само просило что-то включить.
+    fn core_just_asked(&self) -> bool {
+        self.flags.lock().unwrap().core_asked.is_some_and(|at| at.elapsed() < SAME_REQUEST)
+    }
+
+    /// Что только что продолжило «включи спотифай».
+    fn just_opened(&self) -> Option<Plan> {
+        self.flags.lock().unwrap().opened.as_ref().filter(|(_, at)| at.elapsed() < SAME_REQUEST).map(|(plan, _)| plan.clone())
+    }
+
     /// «Включи спотифай»: продолжить то, что стоит на паузе, а если нечего — включить музыку. Без нас ядро примет
     /// это за команду умного дома и отдаст Алисе.
     async fn open(&self) -> Option<Value> {
-        if self.flags.lock().unwrap().core_asked.is_some_and(|at| at.elapsed() < SAME_REQUEST) {
+        if self.core_just_asked() {
             return None;
         }
         let seen = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?;
@@ -1287,6 +1304,7 @@ impl Shared {
         if let Err(e) = self.sound(vec![Op::Resume]).await {
             return Some(json!({"handled": true, "answer": e}));
         }
+        self.flags.lock().unwrap().opened = Some((Plan::new(sp.uri.clone(), sp.title.clone(), None), Instant::now()));
         sp.status = "playing".into();
         let state = music::remote(Some(&sp), &self.view(Some(&sp)));
         Some(json!({"handled": true, "answer": "Продолжаю в Spotify.", "state": state}))
@@ -1294,7 +1312,7 @@ impl Shared {
 
     async fn play_phrase(&self, want: Want, query: String) -> Option<Value> {
         // Модель слышит ту же фразу и уже включила музыку сама: второй раз не нужно.
-        if self.flags.lock().unwrap().core_asked.is_some_and(|at| at.elapsed() < SAME_REQUEST) {
+        if self.core_just_asked() {
             return None;
         }
         if self.ctx.missing_keys(want) {
@@ -1756,6 +1774,15 @@ impl Plugin for SpotifyPlugin {
                     }
                     Ok(done.unwrap_or(NOTHING).into())
                 }
+                "tool" if params["name"] == RESUME_TOOL => {
+                    let _turn = sh.orders.lock().await;
+                    if sh.core_just_asked() {
+                        return Ok("Уже включаю.".into());
+                    }
+                    let done = sh.open().await;
+                    Self::close_dialog(core);
+                    Ok(done.map_or_else(|| fail("не отвечает").into(), |r| r["answer"].clone()))
+                }
                 "command" => {
                     let text = params.as_str().unwrap_or("");
                     let r = tokio::time::timeout(COMMAND_BUDGET, sh.command(text)).await.ok().flatten();
@@ -1771,7 +1798,8 @@ impl Plugin for SpotifyPlugin {
         })
     }
 
-    /// Музыку модель включает инструментом ядра, а плейлистов хозяина не знает и перемешать играющее не умеет.
+    /// Музыку модель включает инструментом ядра, а плейлистов хозяина не знает, перемешать играющее и продолжить Spotify
+    /// с паузы без него не умеет.
     fn tools(&self) -> Vec<Value> {
         vec![json!({
             "type": "function",
@@ -1792,6 +1820,14 @@ impl Plugin for SpotifyPlugin {
                 "properties": {"on": {"type": "boolean", "description": "true — вперемешку, false — по порядку"}},
                 "required": ["on"]
             }
+        }), json!({
+            "type": "function",
+            "name": RESUME_TOOL,
+            "description": "Включить Spotify, когда просят просто «включи спотифай», «запусти Spotify», «вруби мой спотифай», «через спотифай» \
+                и не говорят, что именно включить: продолжит то, что стояло на паузе. Вызывай его вместо play_music и не подставляй туда «музыка». \
+                Если назвали музыку, песню, исполнителя, альбом, плейлист, лайки или рекомендации — это play_music. \
+                Ответь одним-двумя словами: разговор после этого закончится.",
+            "parameters": {"type": "object", "properties": {}}
         })]
     }
 

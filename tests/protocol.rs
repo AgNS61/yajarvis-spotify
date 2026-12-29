@@ -19,7 +19,7 @@ async fn init_then_command_then_shutdown() {
     write_frame(&mut stdin, &json!({"id":1,"method":"init","params":{"api":2,"info":{},"settings":{"login_page":false}}})).await.unwrap();
     let reply = read_frame(&mut stdout).await.unwrap();
     assert_eq!(reply["result"]["api"], 2);
-    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 3);
 
     write_frame(&mut stdin, &json!({"id":2,"method":"command","params":"привет"})).await.unwrap();
     let mut reply = read_frame(&mut stdout).await.unwrap();
@@ -454,7 +454,7 @@ async fn music_is_started_only_by_the_core_tool() {
     let mut p = harness::start("tools", None).await;
     let tools = p.tools.as_array().unwrap();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names, ["spotify_playlists", "spotify_shuffle"]);
+    assert_eq!(names, ["spotify_playlists", "spotify_shuffle", "spotify_resume"]);
     // Ядро молча отбрасывает инструменты другой формы.
     assert!(tools.iter().all(|t| t["type"] == "function" && t["parameters"].is_object()));
     let told = p.call("tool", json!({"name": "spotify_playlists", "arguments": {}})).await;
@@ -2187,6 +2187,27 @@ async fn turning_spotify_on_continues_the_paused_track() {
     p.wait_log(1).await;
     ms(300).await;
     assert_eq!(p.log(), ["play"], "тот же трек, без нового поиска");
+    p.finish().await;
+}
+
+/// Журнал 30.12, 02:21: голосом та же просьба приходит от модели, и она звала `play_music` с запросом «музыка»:
+/// вместо песни на паузе включались рекомендации. Теперь у неё есть свой инструмент.
+#[tokio::test(flavor = "current_thread")]
+async fn assistant_can_turn_spotify_on() {
+    let resume = json!({"name": "spotify_resume", "arguments": {}});
+    let mut p = harness::start("opentool", None).await;
+    p.now("{}", "paused", 1000);
+    assert_eq!(p.call("tool", resume.clone()).await, "Продолжаю в Spotify.");
+    // Модель заодно позвала и `play_music`: просьба одна, песню она не меняет.
+    let r = p.music("play", json!({"query": "музыка"})).await;
+    assert!(r["error"].is_null() && r["value"]["ID"].as_str().unwrap().starts_with("spotify:track:"), "{r}");
+    ms(500).await;
+    assert_eq!(p.log(), ["play"]);
+    // Назвали исполнителя — это уже другая просьба.
+    p.music("play_id", json!({"id": "spotify:artist:abc", "title": "Артист"})).await;
+    assert!(p.wait_log(2).await.iter().any(|l| l == "play spotify:artist:abc"), "{:?}", p.log());
+    // И наоборот: музыку уже включают, продолжать поверх неё нечего.
+    assert_eq!(p.call("tool", resume).await, "Уже включаю.");
     p.finish().await;
 }
 

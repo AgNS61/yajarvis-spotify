@@ -1606,6 +1606,10 @@ mod fake_spotify {
             "/v1/me/albums" => json!({"total": 0, "items": []}),
             "/v1/search" => {
                 std::thread::sleep(Duration::from_millis(500));
+                if query.contains("type=album&") {
+                    let found = if said("рови") { vec![json!({"uri": "spotify:album:blood", "name": "Группа крови", "artists": [{"name": "Кино"}]})] } else { vec![] };
+                    return json!({"albums": {"items": found}});
+                }
                 if query.contains("type=artist&") {
                     return json!({"artists": {"items": [{"uri": "spotify:artist:alisa", "name": "Алиса"}]}});
                 }
@@ -1613,7 +1617,7 @@ mod fake_spotify {
                     vec![track("namesake", "Мой плейлист", "Ангел")]
                 } else if said("узык") {
                     vec![track("mirage", "Музыка нас связала", "Мираж")]
-                } else if said("лиса") {
+                } else if said("лиса") || said("ебо") {
                     vec![track("sky", "Небо", "Другие")]
                 } else {
                     vec![track("blood", "Группа крови", "Кино")]
@@ -1944,4 +1948,20 @@ async fn sound_through_the_core_is_ducked_instead_of_paused() {
     p.finish().await;
     let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
     let _ = std::fs::remove_file(capture);
+}
+
+/// Issue #12: просили альбом, а включалась песня с тем же названием. Слово «album» модель пишет и по-английски.
+#[tokio::test(flavor = "current_thread")]
+async fn album_is_not_a_song_of_the_same_name() {
+    let mut p = fake_spotify::plug("album", false).await;
+    for q in ["альбом Группа крови", "album Группа крови", "Группа крови Кино альбом"] {
+        let r = p.music("play", json!({"query": q})).await;
+        assert_eq!(r["value"]["ID"], "spotify:album:blood", "{q}: {r}");
+    }
+    let r = p.music("play", json!({"query": "группа крови"})).await;
+    assert_eq!(r["value"]["ID"], "spotify:track:blood", "{r}");
+    // Такого альбома нет: лучше песня, чем ничего.
+    let r = p.music("play", json!({"query": "альбом Небо"})).await;
+    assert_eq!(r["value"]["ID"], "spotify:track:sky", "{r}");
+    p.finish().await;
 }

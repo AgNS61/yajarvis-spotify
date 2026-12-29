@@ -67,12 +67,14 @@ async fn finish(s: &Setup) -> Stage {
 #[tokio::test(flavor = "current_thread")]
 async fn installs_with_key_name_and_answers() {
     // Как настоящий: задаёт вопросы и оставляет работать фоновый процесс с тем же выводом.
-    let script = "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > @DIR@/args\nread A; read B; read C; echo \"$A|$B|$C|\" > @DIR@/answers\nsleep 20 &\necho ok\n";
+    let script = "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > @DIR@/args\npwd > @DIR@/cwd\nread A; read B; read C; echo \"$A|$B|$C|\" > @DIR@/answers\nsleep 20 &\necho ok\n";
     let (s, dir) = setup("ok", script, None).await;
     let t = std::time::Instant::now();
     s.start(Order::new(KEY, "Кухня", Some(("ID1".into(), "SEC1".into()))).ok().unwrap());
     assert_eq!(finish(&s).await, Stage::Done);
     assert!(t.elapsed().as_secs() < 10, "не ждём оставшийся Soloist");
+    // Мост Soloist ищет свои файлы там, откуда его запустили, а папку установщика потом удаляют.
+    assert_eq!(std::fs::read_to_string(dir.join("cwd")).unwrap().trim(), "/");
     assert_eq!(std::fs::read_to_string(dir.join("args")).unwrap(), format!("--linear\n--\n{KEY}\nКухня\n"));
     assert_eq!(std::fs::read_to_string(dir.join("answers")).unwrap(), "ID1|SEC1||\n");
     assert!(!dir.join("work").exists(), "временные файлы убраны");

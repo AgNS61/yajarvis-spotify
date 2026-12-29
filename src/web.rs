@@ -3,7 +3,7 @@
 
 use crate::keys::{self, Keys};
 use crate::net::{self, Route};
-use crate::pick::{Kind, Pick, artist_name, pick};
+use crate::pick::{Kind, Pick, album_name, artist_name, pick};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
@@ -342,6 +342,13 @@ pub async fn search(keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>
 }
 
 pub async fn search_at(base: &Base, keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>, String> {
+    // Просили альбом: одноимённая песня в общем поиске стоит выше. Не нашёлся — ищем как обычно.
+    if kind == Kind::Any && let Some(name) = album_name(query) {
+        let v = app_get(keys, base, search_url(&base.api, &name, Kind::Album)).await?;
+        if let Some(p) = pick(&name, Kind::Album, &v) {
+            return Ok(Some(p));
+        }
+    }
     let general = app_get(keys, base, search_url(&base.api, query, kind)).await?;
     let found = pick(query, kind, &general);
     // «Группа Алиса» в общем поиске не нашлась: ищем по имени, без слова «группа».

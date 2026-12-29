@@ -434,7 +434,7 @@ impl Setup {
             None => "\n\n".to_string(),
         };
         let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.arg(script).args(["--linear", "--", &order.key, &order.name]).current_dir(script.parent().unwrap_or(Path::new("/")));
+        cmd.arg(script).args(["--linear", "--", &order.key, &order.name]);
         self.execute(cmd, &answers).await
     }
 
@@ -446,7 +446,10 @@ impl Setup {
         if let Some(proxy) = self.via.lock().unwrap().as_ref() {
             cmd.env("ALL_PROXY", proxy);
         }
+        // Soloist и его мост запоминают папку, из которой их запустили. Увидев в ней `bin/soloist`, как в папке
+        // установщика, мост ищет свои скрипты там, а её потом удаляют, и команды моста пропадают.
         let mut child = cmd
+            .current_dir("/")
             .env("PATH", PATH)
             .env("HOME", "/root")
             .stdin(Stdio::piped())

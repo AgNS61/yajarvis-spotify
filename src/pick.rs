@@ -113,6 +113,14 @@ fn query_words(query: &str) -> Vec<String> {
     norm(query).split(' ').filter(|w| !w.is_empty() && !STOP_WORDS.contains(w)).map(str::to_string).collect()
 }
 
+/// «Альбом Группа крови», «Кино album»: что искать среди альбомов. Модель пишет это слово и по-английски.
+pub fn album_name(query: &str) -> Option<String> {
+    const ALBUM: &[&str] = &["альбом", "альбома", "album"];
+    let said = norm(query);
+    let (album, rest): (Vec<&str>, Vec<&str>) = said.split(' ').partition(|w| ALBUM.contains(w));
+    (!album.is_empty() && rest.iter().any(|w| !w.is_empty())).then(|| rest.join(" "))
+}
+
 fn word_hit(word: &str, hay: &str) -> bool {
     if word.chars().count() >= 3 {
         hay.contains(word)

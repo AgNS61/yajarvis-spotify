@@ -1341,7 +1341,7 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
     let proc = PathBuf::from(format!("{root}/proc"));
     let mut road = net::road();
     let mut proxy: Option<Proxy> = None;
-    let mut sound: Option<tokio::task::JoinHandle<()>> = None;
+    let mut sound: Option<[tokio::task::JoinHandle<()>; 2]> = None;
     let mut tries = 0;
     loop {
         let sh = state.lock().unwrap().clone();
@@ -1362,15 +1362,16 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
         }
         match (sound.is_some(), relay_setup(&sh.ctx.dir).is_some()) {
             (false, true) => {
-                let (volume, task) = start_relay(&sh.ctx.dir, core.clone()).unzip();
-                sh.speaker.shared.store(volume.is_some(), Ordering::Relaxed);
-                state.lock().unwrap().relay = volume;
-                sound = task;
+                sound = start_relay(&sh.ctx.dir, core.clone()).map(|(volume, task)| {
+                    sh.speaker.shared.store(true, Ordering::Relaxed);
+                    state.lock().unwrap().relay = Some(volume.clone());
+                    [task, tokio::spawn(mind_alice(sh.speaker.clone(), sh.level.clone(), volume))]
+                });
             }
             (true, false) => {
                 sh.speaker.shared.store(false, Ordering::Relaxed);
                 state.lock().unwrap().relay = None;
-                sound.take().inspect(|t| t.abort());
+                sound.take().into_iter().flatten().for_each(|t| t.abort());
             }
             _ => {}
         }
@@ -1512,6 +1513,19 @@ fn start_relay(dir: &Path, core: HostLink) -> Option<(relay::Volume, tokio::task
         Box::pin(async move { core.call(method, params, PCM_WAIT).await })
     });
     Some((volume.clone(), relay::spawn(capture, volume, aplay, core)))
+}
+
+/// Как часто смотреть, не заговорила ли Алиса.
+const ALICE_EVERY: Duration = Duration::from_millis(100);
+
+/// Держит музыку тихой, пока Алиса слушает, думает и отвечает. Ядро приглушает её лишь на пару секунд после
+/// вопроса, а отметка моста Soloist стоит до конца разговора.
+async fn mind_alice(speaker: Arc<Speaker>, level: Arc<tokio::sync::watch::Sender<Level>>, volume: relay::Volume) {
+    loop {
+        let full = Some(level.borrow().full as f32).filter(|v| *v > 0.0).unwrap_or(relay::NORMAL);
+        volume.hush(speaker.alice_is_busy().then_some(full));
+        tokio::time::sleep(ALICE_EVERY).await;
+    }
 }
 
 impl SpotifyPlugin {

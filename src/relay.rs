@@ -150,13 +150,17 @@ pub fn available(soloist_dir: &Path) -> bool {
     std::fs::read_to_string(soloist_dir.join(SOLOIST_CONF)).is_ok_and(|c| c.contains("Loopback"))
 }
 
-/// Громкость, которую задаёт ядро через `volume`, и когда последний раз был слышен звук.
+/// Громкость, которую задаёт ядро через `volume`, когда последний раз был слышен звук и говорит ли Алиса.
 #[derive(Clone)]
-pub struct Volume(Arc<AtomicU32>, Arc<Mutex<Option<Instant>>>);
+pub struct Volume(Arc<AtomicU32>, Arc<Mutex<Option<Instant>>>, Arc<AtomicU32>);
+
+/// Как ядро приглушает музыку под голосом (`music_gain` в YaJarvis): доля громкости и потолок.
+const DUCK_RATIO: f32 = 0.22;
+const DUCK_MAX: f32 = 0.18;
 
 impl Default for Volume {
     fn default() -> Self {
-        Volume(Arc::new(AtomicU32::new(NORMAL.to_bits())), Arc::default())
+        Volume(Arc::new(AtomicU32::new(NORMAL.to_bits())), Arc::default(), Arc::new(AtomicU32::new(f32::INFINITY.to_bits())))
     }
 }
 
@@ -165,7 +169,13 @@ impl Volume {
         self.0.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
     pub fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
+        f32::from_bits(self.0.load(Ordering::Relaxed)).min(f32::from_bits(self.2.load(Ordering::Relaxed)))
+    }
+    /// Держать музыку тихой, что бы ни прислало ядро: говорит Алиса. `full` — обычная громкость музыки,
+    /// `None` — Алиса замолчала. Если ядро приглушило и само, тише от этого не станет.
+    pub fn hush(&self, full: Option<f32>) {
+        let cap = full.map_or(f32::INFINITY, |v| (v * DUCK_RATIO).min(DUCK_MAX));
+        self.2.store(cap.to_bits(), Ordering::Relaxed);
     }
     /// Soloist сейчас играет через плагин. Одного конфига мало: обновление Soloist переписывает
     /// `start.sh`, и он снова занимает динамик сам.

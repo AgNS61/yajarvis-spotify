@@ -2057,3 +2057,40 @@ async fn resume_does_not_wait_for_a_shared_speaker() {
     assert_eq!(p.direct(), ["play"], "ждал динамик");
     p.finish().await;
 }
+
+/// Ядро приглушает музыку под Алису лишь на пару секунд, а рассказывать она может долго. Пока мост Soloist
+/// отмечает, что она занята, плагин держит музыку тихой сам.
+#[tokio::test(flavor = "current_thread")]
+async fn music_stays_quiet_while_alice_speaks() {
+    use base64::Engine;
+    let capture = std::env::temp_dir().join(format!("spotify-alice-capture-{}.sh", std::process::id()));
+    // 20 мс звука 0x1010 каждые 20 мс.
+    std::fs::write(&capture, "head -c 3840 /dev/zero | tr '\\0' '\\20' > \"$0.pcm\"\nwhile cat \"$0.pcm\"; do sleep 0.02; done\n").unwrap();
+    let env = [("JARVIS_SPOTIFY_CAPTURE", format!("sh {}", capture.display())), ("JARVIS_SPOTIFY_APLAY", "cat".to_string())];
+    let mut p = harness::start_env("hush", None, json!({}), &env).await;
+    p.playing();
+    // Последний отсчёт, который плагин отдал ядру.
+    let loud = |p: &harness::Plug| {
+        let pcm = p.told.iter().rev().find(|(m, c)| m == "music.pcm" && !c["pcm"].as_str().unwrap().is_empty()).unwrap().1["pcm"].clone();
+        let raw = base64::engine::general_purpose::STANDARD.decode(pcm.as_str().unwrap()).unwrap();
+        i16::from_le_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]) as f64 / 0x1010 as f64
+    };
+    p.listen(1500).await;
+    let full = loud(&p);
+    assert!(full > 0.4, "{full}");
+    p.alice(true);
+    p.listen(1500).await;
+    let hushed = loud(&p);
+    assert!(hushed < full * 0.3 && hushed > full * 0.1, "{full} → {hushed}");
+    // Джарвис заговорил вместе с ней: тише один раз, а не дважды.
+    p.volume(0.115).await;
+    p.listen(1200).await;
+    assert!((loud(&p) - 0.115).abs() < 0.03, "{}", loud(&p));
+    p.volume(0.5225).await;
+    p.alice(false);
+    p.listen(2500).await;
+    assert!(loud(&p) > 0.45, "{}", loud(&p));
+    p.finish().await;
+    let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
+    let _ = std::fs::remove_file(capture);
+}

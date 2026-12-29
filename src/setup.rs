@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::Duration;
 
 const RELEASE: &str = "https://github.com/Horohi/soloist-station-lite/releases/latest/download";
@@ -146,11 +146,13 @@ pub struct Setup {
     stage: Arc<Mutex<Stage>>,
     /// Прокси для Soloist, когда он ходит через VPN.
     via: Arc<Mutex<Option<String>>>,
+    /// Номер последней работы: результат новой не должен стереть таймер прежней.
+    turn: Arc<AtomicU64>,
 }
 
 impl Setup {
     pub fn new(env: Env) -> Setup {
-        Setup { env, stage: Arc::new(Mutex::new(Stage::Idle)), via: Arc::default() }
+        Setup { env, stage: Arc::new(Mutex::new(Stage::Idle)), via: Arc::default(), turn: Arc::default() }
     }
 
     pub fn stage(&self) -> Stage {
@@ -224,6 +226,7 @@ impl Setup {
             }
             *s = Stage::Running("Готовлюсь".into());
         }
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
         let me = self.clone();
         tokio::spawn(async move {
             let (said, result) = match &job {
@@ -257,7 +260,7 @@ impl Setup {
             // «Установлен, запускается» — ненадолго: потом страница верит только самому Soloist.
             tokio::time::sleep(me.env.settle).await;
             let mut s = me.stage.lock().unwrap();
-            if matches!(*s, Stage::Done | Stage::Removed | Stage::Updated { .. } | Stage::Newest) {
+            if me.turn.load(Ordering::Relaxed) == turn && matches!(*s, Stage::Done | Stage::Removed | Stage::Updated { .. } | Stage::Newest) {
                 *s = Stage::Idle;
             }
         });

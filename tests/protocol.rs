@@ -2023,6 +2023,10 @@ async fn music_is_ducked_unless_pause_is_chosen() {
     std::fs::write(p.solo.join("start.sh"), old).unwrap();
     p.listen(4000).await;
     assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), start);
+    // Конфиг положила другая версия плагина, с другими словами в первой строке: он всё равно наш.
+    let conf = p.solo.join("jarvis-alsa.conf");
+    let text = std::fs::read_to_string(&conf).unwrap();
+    std::fs::write(&conf, format!("# Создан плагином Spotify для YaJarvis: по-другому.\n{}", text.split_once('\n').unwrap().1)).unwrap();
     let mut pause = p.settings.clone();
     pause["pause"] = json!(true);
     p.call("configure", pause).await;

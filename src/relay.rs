@@ -60,8 +60,9 @@ pub fn capture_command() -> Vec<String> {
     v
 }
 
-/// Первая строка файла, который положил плагин: такой он потом и убирает сам, а настроенный руками не трогает.
-const OURS: &str = "# Создан плагином Spotify для YaJarvis: приглушение музыки под голосом.\n";
+/// Так начинается файл, который положил плагин: такой он потом и убирает сам, а настроенный руками не трогает.
+/// Не менять: по этим словам новая версия узнаёт файл прежней.
+const OURS: &str = "# Создан плагином Spotify для YaJarvis";
 const BLOCK_START: &str = "# Плагин Spotify для YaJarvis: звук через петлю ALSA.\n";
 const BLOCK_END: &str = "# Конец вставки плагина Spotify.\n";
 /// Перед этой строкой `start.sh` устройство вывода уже выбрано, а плеер ещё не запущен.
@@ -142,7 +143,7 @@ pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
         crate::setup::replace_script(&start, &format!("{before}{block}{after}")).ok()?;
     }
     if made.is_none() {
-        std::fs::write(&conf, format!("{OURS}{}", include_str!("../extras/soloist/jarvis-alsa.conf"))).ok()?;
+        std::fs::write(&conf, format!("{OURS}: приглушение музыки под голосом.\n{}", include_str!("../extras/soloist/jarvis-alsa.conf"))).ok()?;
     }
     Some(true)
 }

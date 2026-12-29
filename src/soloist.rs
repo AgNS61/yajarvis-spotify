@@ -302,6 +302,11 @@ impl Soloist {
         }
     }
 
+    /// Номер процесса плеера, как его записал `start.sh`.
+    pub fn pid(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.join("data/soloist.pid")).ok()
+    }
+
     /// Имя этой колонки как устройства Spotify, если его удалось найти в настройках Soloist.
     pub fn device_name(&self) -> Option<String> {
         device_name_from(&std::fs::read_to_string(self.dir.join("data/settings")).ok()?)

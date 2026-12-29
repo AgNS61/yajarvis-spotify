@@ -190,6 +190,13 @@ struct New {
     sum: Option<String>,
 }
 
+/// Как `migrate-standalone-start.sh` пакета 1.6.3 на Миди: узнаёт запуск, только если `nohup` и плеер в одной строке.
+const MIGRATE: &str = "s=$1/start.sh\ngrep -q 'SOLOIST_DMIX_FIX=' \"$s\" && exit 0\ngrep -Eq '^nohup[[:space:]].*/bin/soloist([[:space:]]|$)' \"$s\" || exit 0\n\
+awk '/^nohup[[:space:]].*\\/bin\\/soloist/{print \"export SOLOIST_DMIX_FIX=1\"} {print}' \"$s\" > \"$s.m\" && mv \"$s.m\" \"$s\"\n";
+/// Запуск, каким его оставлял плагин 0.3.5 и 0.3.6, и каким он должен быть.
+const SPLIT: &str = "nohup env LD_LIBRARY_PATH=\"/x/lib64\" \\\nLD_PRELOAD=\"$DUCK_PRELOAD\" \\\n/x/bin/soloist \\\n    -n \"Кухня\" &\n";
+const JOINED: &str = "export SOLOIST_DMIX_FIX=1\nnohup env LD_LIBRARY_PATH=\"/x/lib64\" LD_PRELOAD=\"$DUCK_PRELOAD\" /x/bin/soloist \\\n    -n \"Кухня\" &\n";
+
 const JANUARY: New = New { tag: "v1.7.0", player: "january", sum: None };
 
 /// Стоящий Soloist 1.6.2 с плеером october; что с ним делали, пишется в `log`.
@@ -202,7 +209,7 @@ async fn installed(name: &str, new: New) -> (Arc<Login>, Setup, PathBuf) {
         std::fs::write(path, text).unwrap();
     };
     let log = dir.join("log").display().to_string();
-    for (file, text) in [("bin/soloist", new.player), ("scripts/stop.sh", "echo new-stop"), ("scripts/status.sh", ""), ("scripts/soloist-cli", "new-cli"), ("scripts/migrate-standalone-start.sh", &format!("echo \"migrate $1\" >> {log}")), ("start.sh", "чужой"), ("spotify_api.conf", "чужой"), ("data/x", "чужой"), ("version", new.tag), ("tests/t.py", ""), ("install.sh", "")] {
+    for (file, text) in [("bin/soloist", new.player), ("scripts/stop.sh", "echo new-stop"), ("scripts/status.sh", ""), ("scripts/soloist-cli", "new-cli"), ("scripts/migrate-standalone-start.sh", &format!("echo \"migrate $1\" >> {log}\n{MIGRATE}")), ("start.sh", "чужой"), ("spotify_api.conf", "чужой"), ("data/x", "чужой"), ("version", new.tag), ("tests/t.py", ""), ("install.sh", "")] {
         put(format!("pkg/{file}"), text);
     }
     let pkg = dir.join("p.tar.gz");
@@ -395,5 +402,40 @@ async fn installer_is_mended_before_it_runs() {
     s.start(Order::new(KEY, "", None).ok().unwrap());
     assert_eq!(finish(&s).await, Stage::Done);
     let start = std::fs::read_to_string(dir.join("start.sh")).unwrap();
-    assert!(start.starts_with("nohup env LD_LIBRARY_PATH=\"/data/opt/soloist/lib64\" \\\nLD_PRELOAD=\"$DUCK_PRELOAD\" \\\n/data/opt/soloist/bin/soloist \\\n    -n"), "{start}");
+    assert!(start.starts_with("nohup env LD_LIBRARY_PATH=\"/data/opt/soloist/lib64\" LD_PRELOAD=\"$DUCK_PRELOAD\" /data/opt/soloist/bin/soloist \\\n    -n"), "{start}");
+}
+
+/// Issue #13: плагин разносил `nohup` и плеер по строкам, миграция пакета не узнавала запуск, и на Миди не было звука.
+#[tokio::test(flavor = "current_thread")]
+async fn update_brings_the_midi_sound_fix_to_a_mended_start_script() {
+    let (l, s, dir) = installed("midifix", JANUARY).await;
+    let start = dir.join("solo/start.sh");
+    // Запускать нечего: тест смотрит только на сам файл.
+    std::fs::write(&start, format!("exit 0\n{SPLIT}")).unwrap();
+    ask(&l, "POST", "/update", l.csrf()).await;
+    assert!(matches!(finish(&s).await, Stage::Updated { .. }));
+    assert_eq!(std::fs::read_to_string(start).unwrap(), format!("exit 0\n{JOINED}"));
+}
+
+/// То же у тех, кто уже обновился: версия последняя, и обновление ничего не исправит.
+#[tokio::test(flavor = "current_thread")]
+async fn split_start_script_is_healed_without_an_update() {
+    let (s, dir) = setup("heal", "#!/bin/sh\n", None).await;
+    let solo = dir.join("solo");
+    std::fs::create_dir_all(solo.join("scripts")).unwrap();
+    std::fs::write(solo.join("scripts/migrate-standalone-start.sh"), MIGRATE).unwrap();
+    let start = solo.join("start.sh");
+    let ran = format!("touch {}\n", dir.join("ran").display());
+    std::fs::write(&start, format!("{ran}{SPLIT}")).unwrap();
+    s.heal(&solo.join(""));
+    assert_eq!(finish(&s).await, Stage::Idle);
+    assert_eq!(std::fs::read_to_string(&start).unwrap(), format!("{ran}{JOINED}"));
+    assert!(!dir.join("ran").exists(), "музыка может играть: перезапуск не здесь");
+    s.heal(&solo);
+    assert_eq!(s.stage(), Stage::Idle, "второй раз чинить нечего");
+    // Запуск самого пакета работает и так: чужой файл не трогаем.
+    let own = "LD_LIBRARY_PATH=\"/x/lib64\" \\\nLD_PRELOAD=\"\" \\\nnohup /x/bin/soloist &\n";
+    std::fs::write(&start, own).unwrap();
+    s.heal(&solo);
+    assert_eq!((s.stage(), std::fs::read_to_string(&start).unwrap().as_str()), (Stage::Idle, own));
 }

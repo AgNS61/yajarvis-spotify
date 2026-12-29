@@ -332,6 +332,12 @@ mod harness {
         pub fn starts(&self) -> Vec<String> {
             std::fs::read_to_string(self.solo.join("starts")).unwrap_or_default().lines().map(String::from).collect()
         }
+        /// Сколько процессов сейчас подключено к общему микшеру.
+        pub fn mixer_users(&self, n: u32) {
+            let dir = self.root.join("sys/proc/sysvipc");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("shm"), format!("       key      shmid perms                  size  cpid  lpid nattch   uid\n      1024     327682   666                   496  2815  2312      {n}     0\n")).unwrap();
+        }
         /// Куда сейчас играет Soloist: `APULSE_PLAYBACK_DEVICE` из его окружения.
         pub fn plays_into(&self) -> String {
             self.soloist_env("APULSE_PLAYBACK_DEVICE")
@@ -2087,8 +2093,17 @@ async fn music_stays_quiet_while_alice_speaks() {
     p.listen(1200).await;
     assert!((loud(&p) - 0.115).abs() < 0.03, "{}", loud(&p));
     p.volume(0.5225).await;
+    // Мост снимает отметку через 30 с, а Алиса ещё говорит: к микшеру подключён не только плагин.
+    p.mixer_users(2);
     p.alice(false);
+    p.listen(1800).await;
+    assert!(loud(&p) < 0.2, "{}", loud(&p));
+    p.mixer_users(1);
     p.listen(2500).await;
+    assert!(loud(&p) > 0.45, "{}", loud(&p));
+    // Без Алисы чужой звук музыку не приглушает: это забота ядра.
+    p.mixer_users(2);
+    p.listen(1000).await;
     assert!(loud(&p) > 0.45, "{}", loud(&p));
     p.finish().await;
     let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));

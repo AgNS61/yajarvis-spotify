@@ -99,13 +99,23 @@ impl Speaker {
         std::fs::read(self.proc.join(pid.trim()).join("environ")).ok()
     }
 
-    /// Размер общего микшера, если его кто-то держит, а формат у него не тот, что у ALSA внутри Soloist.
-    fn foreign_mixer(&self) -> Option<u64> {
+    /// Общий микшер: его размер и сколько процессов к нему подключено. `None` — его никто не держит.
+    fn mixer(&self) -> Option<(u64, u64)> {
         let table = std::fs::read_to_string(self.proc.join("sysvipc/shm")).ok()?;
         // key shmid perms size cpid lpid nattch …
         let row = table.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|r| r.first() == Some(&MIXER_KEY))?;
         let (size, users): (u64, u64) = (row.get(3)?.parse().ok()?, row.get(6)?.parse().ok()?);
-        (users > 0 && size != MIXER).then_some(size)
+        (users > 0).then_some((size, users))
+    }
+
+    /// Размер общего микшера, если его кто-то держит, а формат у него не тот, что у ALSA внутри Soloist.
+    fn foreign_mixer(&self) -> Option<u64> {
+        self.mixer().map(|(size, _)| size).filter(|size| *size != MIXER)
+    }
+
+    /// Вместе с музыкой, которую играет плагин, звучит кто-то ещё.
+    pub fn someone_else_plays(&self) -> bool {
+        self.mixer().is_some_and(|(_, users)| users > 1)
     }
 
     /// Из динамика ничего не идёт, и Soloist его не уступал.

@@ -1518,12 +1518,28 @@ fn start_relay(dir: &Path, core: HostLink) -> Option<(relay::Volume, tokio::task
 /// Как часто смотреть, не заговорила ли Алиса.
 const ALICE_EVERY: Duration = Duration::from_millis(100);
 
+/// Алиса договорила, если к динамику столько никто другой не подключён.
+const ALICE_TAIL: Duration = Duration::from_millis(500);
+/// Дольше после снятой отметки не ждём: к микшеру мог надолго подключиться кто-то посторонний.
+const ALICE_MAX: Duration = Duration::from_secs(300);
+
 /// Держит музыку тихой, пока Алиса слушает, думает и отвечает. Ядро приглушает её лишь на пару секунд после
-/// вопроса, а отметка моста Soloist стоит до конца разговора.
+/// вопроса. Мост Soloist ставит отметку на весь разговор, но через 30 с снимает её для страховки, поэтому
+/// после неё смотрим, звучит ли вместе с музыкой кто-то ещё.
 async fn mind_alice(speaker: Arc<Speaker>, level: Arc<tokio::sync::watch::Sender<Level>>, volume: relay::Volume) {
+    let (mut marked, mut quiet_until): (Option<Instant>, Option<Instant>) = (None, None);
     loop {
+        let now = Instant::now();
+        let busy = speaker.alice_is_busy();
+        if busy {
+            marked = Some(now);
+        }
+        let still = quiet_until.is_some_and(|at| now < at);
+        if busy || (still && marked.is_some_and(|at| now - at < ALICE_MAX) && speaker.someone_else_plays()) {
+            quiet_until = Some(now + ALICE_TAIL);
+        }
         let full = Some(level.borrow().full as f32).filter(|v| *v > 0.0).unwrap_or(relay::NORMAL);
-        volume.hush(speaker.alice_is_busy().then_some(full));
+        volume.hush((busy || still).then_some(full));
         tokio::time::sleep(ALICE_EVERY).await;
     }
 }

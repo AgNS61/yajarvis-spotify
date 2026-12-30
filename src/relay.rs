@@ -65,8 +65,9 @@ pub fn capture_command() -> Vec<String> {
 const OURS: &str = "# Создан плагином Spotify для YaJarvis";
 const BLOCK_START: &str = "# Плагин Spotify для YaJarvis: звук через петлю ALSA.\n";
 const BLOCK_END: &str = "# Конец вставки плагина Spotify.\n";
-/// Перед этой строкой `start.sh` устройство вывода уже выбрано, а плеер ещё не запущен.
-const ANCHOR: &str = "export APULSE_DIAG=0";
+/// Перед этой строкой `start.sh` устройство вывода уже выбрано, а плеер ещё не запущен. Значение бывает и `1`:
+/// так включают диагностику звука.
+const ANCHOR: &str = "export APULSE_DIAG=";
 /// Куда играет Soloist, когда его звук идёт через плагин.
 const DEVICE: &str = "APULSE_PLAYBACK_DEVICE=jarvis_spotify";
 
@@ -80,7 +81,10 @@ fn has_loop(root: &str) -> bool {
 /// Пока Алиса думает и говорит, мост Soloist велит плееру закрыть звук и сам его приглушает. С петлёй динамик
 /// общий: уступать нечего, а музыку уже приглушает ядро. Иначе она вставала, а плагин закрывал и открывал
 /// динамик под голосом Алисы.
-const QUIET_BRIDGE: [&str; 2] = ["APULSE_YIELD_PATH=/tmp/soloist.yield.disabled", "SOLOIST_DUCK_PATH=/tmp/soloist_duck.disabled"];
+///
+/// `SOLOIST_DMIX_FIX=1` пакет Soloist ставит на Станции Миди ради микшера Яндекса, а петлю с ней открыть нельзя:
+/// «File descriptor in bad state».
+const LOOP_ENV: [&str; 3] = ["APULSE_YIELD_PATH=/tmp/soloist.yield.disabled", "SOLOIST_DUCK_PATH=/tmp/soloist_duck.disabled", "SOLOIST_DMIX_FIX=0"];
 
 /// Есть ли в окружении процесса такая строка `ИМЯ=значение`.
 pub fn has_var(env: &[u8], var: &str) -> bool {
@@ -89,7 +93,7 @@ pub fn has_var(env: &[u8], var: &str) -> bool {
 
 /// Запущен ли Soloist так, как нужно: `on` — играет в петлю. Видно по его окружению.
 pub fn fits(env: &[u8], on: bool) -> bool {
-    if on { has_var(env, DEVICE) && QUIET_BRIDGE.iter().all(|v| has_var(env, v)) } else { !has_var(env, DEVICE) }
+    if on { has_var(env, DEVICE) && LOOP_ENV.iter().all(|v| has_var(env, v)) } else { !has_var(env, DEVICE) }
 }
 
 /// Вставка плагина в `start.sh`: что до неё, она сама и что после.
@@ -124,7 +128,7 @@ pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
         // Петлю в `start.sh` вписали руками.
         None if script.contains(SOLOIST_CONF) => return None,
         None => {
-            let at = script.lines().position(|l| l == ANCHOR)?;
+            let at = script.lines().position(|l| l.starts_with(ANCHOR))?;
             let place: usize = script.split_inclusive('\n').take(at).map(str::len).sum();
             (&script[..place], "", &script[place..])
         }
@@ -137,7 +141,7 @@ pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
              if [ -e {root}/proc/asound/Loopback ]; then\n        \
              export {DEVICE} ALSA_CONFIG_PATH=/usr/share/alsa/alsa.conf:{dir}/{SOLOIST_CONF}\n        \
              export {}\n    fi\nfi\n{BLOCK_END}",
-        QUIET_BRIDGE.join(" ")
+        LOOP_ENV.join(" ")
     );
     if old != block {
         crate::setup::replace_script(&start, &format!("{before}{block}{after}")).ok()?;

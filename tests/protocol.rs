@@ -325,7 +325,7 @@ mod harness {
             let proc = proc.display();
             let script = format!(
                 "{start}\necho \"$ALL_PROXY\" >> '{solo}/starts'\npid=$((4000 + $(wc -l < '{solo}/starts')))\nmkdir -p '{proc}'/$pid\n\
-                 printf 'PATH=/bin\\0ALL_PROXY=%s\\0APULSE_PLAYBACK_DEVICE=%s\\0APULSE_YIELD_PATH=%s\\0SOLOIST_DUCK_PATH=%s\\0' \"$ALL_PROXY\" \"$APULSE_PLAYBACK_DEVICE\" \"$APULSE_YIELD_PATH\" \"$SOLOIST_DUCK_PATH\" > '{proc}'/$pid/environ\necho $pid > '{solo}/data/soloist.pid'\n"
+                 printf 'PATH=/bin\\0ALL_PROXY=%s\\0APULSE_PLAYBACK_DEVICE=%s\\0APULSE_YIELD_PATH=%s\\0SOLOIST_DUCK_PATH=%s\\0SOLOIST_DMIX_FIX=%s\\0' \"$ALL_PROXY\" \"$APULSE_PLAYBACK_DEVICE\" \"$APULSE_YIELD_PATH\" \"$SOLOIST_DUCK_PATH\" \"$SOLOIST_DMIX_FIX\" > '{proc}'/$pid/environ\necho $pid > '{solo}/data/soloist.pid'\n"
             );
             std::fs::write(self.solo.join("start.sh"), script).unwrap();
         }
@@ -1935,7 +1935,7 @@ async fn soloist_goes_through_the_vpn() {
     p.listen(4500).await;
     assert!(p.starts().is_empty(), "музыка играет");
     p.now("{}", "paused", 1000);
-    p.listen(3000).await;
+    p.listen(5000).await;
     let starts = p.starts();
     assert_eq!(starts.len(), 1);
     assert!(starts[0].starts_with("socks5h://soloist:") && starts[0].contains("@127.0.0.1:"), "{starts:?}");
@@ -2018,7 +2018,7 @@ async fn music_is_ducked_unless_pause_is_chosen() {
     let start = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
     assert_eq!(start.matches("jarvis-alsa.conf").count(), 2, "{start}");
     // Вставка от прошлой версии плагина: обновляется, и Soloist узнаёт о новом.
-    let old = start.replace("export APULSE_YIELD_PATH=/tmp/soloist.yield.disabled SOLOIST_DUCK_PATH=/tmp/soloist_duck.disabled\n", "true\n");
+    let old = start.replace("export APULSE_YIELD_PATH=/tmp/soloist.yield.disabled SOLOIST_DUCK_PATH=/tmp/soloist_duck.disabled SOLOIST_DMIX_FIX=0\n", "true\n");
     assert_ne!(old, start);
     std::fs::write(p.solo.join("start.sh"), old).unwrap();
     p.listen(4000).await;
@@ -2033,6 +2033,27 @@ async fn music_is_ducked_unless_pause_is_chosen() {
     p.listen(5000).await;
     assert_eq!((p.starts().len(), p.plays_into().as_str()), (2, ""));
     assert!(!p.solo.join("jarvis-alsa.conf").exists());
+    assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), before, "start.sh прежний");
+    p.finish().await;
+}
+
+/// Issue 13, Станция Миди: пакет Soloist 1.6.3 включает там `SOLOIST_DMIX_FIX`, а с ней наша петля не открывается
+/// («File descriptor in bad state»), и вместо музыки тишина. Диагностику звука люди тоже включают сами.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_opens_on_a_midi_station() {
+    let mut p = harness::start("midi", None).await;
+    p.boot_soloist("export SOLOIST_DMIX_FIX=1\nexport APULSE_DIAG=1");
+    p.has_loop();
+    let before = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
+    p.now("{}", "paused", 1000);
+    p.listen(5000).await;
+    assert_eq!((p.plays_into().as_str(), p.soloist_env("SOLOIST_DMIX_FIX").as_str()), ("jarvis_spotify", "0"));
+    // Паузе вместо приглушения эта переменная нужна по-прежнему: возвращаем как было.
+    let mut pause = p.settings.clone();
+    pause["pause"] = json!(true);
+    p.call("configure", pause).await;
+    p.listen(5000).await;
+    assert_eq!((p.plays_into().as_str(), p.soloist_env("SOLOIST_DMIX_FIX").as_str()), ("", "1"));
     assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), before, "start.sh прежний");
     p.finish().await;
 }

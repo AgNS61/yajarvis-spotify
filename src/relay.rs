@@ -65,9 +65,10 @@ pub fn capture_command() -> Vec<String> {
 const OURS: &str = "# Создан плагином Spotify для YaJarvis";
 const BLOCK_START: &str = "# Плагин Spotify для YaJarvis: звук через петлю ALSA.\n";
 const BLOCK_END: &str = "# Конец вставки плагина Spotify.\n";
-/// Перед этой строкой `start.sh` устройство вывода уже выбрано, а плеер ещё не запущен. Значение бывает и `1`:
-/// так включают диагностику звука.
-const ANCHOR: &str = "export APULSE_DIAG=";
+/// Так начинается запуск плеера в `start.sh`: у пакета и после починки `mended`. Вставка стоит прямо перед ним.
+/// Раньше ставить нельзя: пакеты до 1.6.3 задают `APULSE_YIELD_PATH` ниже, а обновление Soloist дописывает
+/// `SOLOIST_DMIX_FIX=1` перед самым запуском, и вставку перебивали.
+const LAUNCH: [&str; 2] = ["LD_LIBRARY_PATH=", "nohup "];
 /// Куда играет Soloist, когда его звук идёт через плагин.
 const DEVICE: &str = "APULSE_PLAYBACK_DEVICE=jarvis_spotify";
 
@@ -123,16 +124,13 @@ pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
     if !has_loop(root) {
         return None;
     }
-    let (before, old, after) = match split_block(&script) {
-        Some(parts) => parts,
-        // Петлю в `start.sh` вписали руками.
-        None if script.contains(SOLOIST_CONF) => return None,
-        None => {
-            let at = script.lines().position(|l| l.starts_with(ANCHOR))?;
-            let place: usize = script.split_inclusive('\n').take(at).map(str::len).sum();
-            (&script[..place], "", &script[place..])
-        }
-    };
+    let plain = split_block(&script).map_or(script.clone(), |(before, _, after)| format!("{before}{after}"));
+    // Петлю в `start.sh` вписали руками.
+    if plain.contains(SOLOIST_CONF) {
+        return None;
+    }
+    let at = plain.lines().position(|l| LAUNCH.iter().any(|start| l.starts_with(start)))?;
+    let (before, after) = plain.split_at(plain.split_inclusive('\n').take(at).map(str::len).sum());
     let dir = dir.display().to_string();
     let dir = dir.trim_end_matches('/');
     let block = format!(
@@ -143,8 +141,9 @@ pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
              export {}\n    fi\nfi\n{BLOCK_END}",
         LOOP_ENV.join(" ")
     );
-    if old != block {
-        crate::setup::replace_script(&start, &format!("{before}{block}{after}")).ok()?;
+    let arranged = format!("{before}{block}{after}");
+    if script != arranged {
+        crate::setup::replace_script(&start, &arranged).ok()?;
     }
     if made.is_none() {
         std::fs::write(&conf, format!("{OURS}: приглушение музыки под голосом.\n{}", include_str!("../extras/soloist/jarvis-alsa.conf"))).ok()?;

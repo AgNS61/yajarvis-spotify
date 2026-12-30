@@ -324,7 +324,7 @@ mod harness {
             std::fs::write(self.solo.join("data/soloist.pid"), "4000\n").unwrap();
             let proc = proc.display();
             let script = format!(
-                "{start}\necho \"$ALL_PROXY\" >> '{solo}/starts'\npid=$((4000 + $(wc -l < '{solo}/starts')))\nmkdir -p '{proc}'/$pid\n\
+                "{start}\nnohup true >/dev/null 2>&1\necho \"$ALL_PROXY\" >> '{solo}/starts'\npid=$((4000 + $(wc -l < '{solo}/starts')))\nmkdir -p '{proc}'/$pid\n\
                  printf 'PATH=/bin\\0ALL_PROXY=%s\\0APULSE_PLAYBACK_DEVICE=%s\\0APULSE_YIELD_PATH=%s\\0SOLOIST_DUCK_PATH=%s\\0SOLOIST_DMIX_FIX=%s\\0' \"$ALL_PROXY\" \"$APULSE_PLAYBACK_DEVICE\" \"$APULSE_YIELD_PATH\" \"$SOLOIST_DUCK_PATH\" \"$SOLOIST_DMIX_FIX\" > '{proc}'/$pid/environ\necho $pid > '{solo}/data/soloist.pid'\n"
             );
             std::fs::write(self.solo.join("start.sh"), script).unwrap();
@@ -2041,13 +2041,33 @@ async fn music_is_ducked_unless_pause_is_chosen() {
 /// («File descriptor in bad state»), и вместо музыки тишина. Диагностику звука люди тоже включают сами.
 #[tokio::test(flavor = "current_thread")]
 async fn loop_opens_on_a_midi_station() {
-    let mut p = harness::start("midi", None).await;
-    p.boot_soloist("export SOLOIST_DMIX_FIX=1\nexport APULSE_DIAG=1");
+    // Свежий `start.sh` ставит переменную в начале, а обновление Soloist с 1.6.2 дописывает её перед самым запуском.
+    // Там же у старых пакетов и своя `APULSE_YIELD_PATH`, на любой Станции.
+    let fresh = "export SOLOIST_DMIX_FIX=1\nexport APULSE_DIAG=1";
+    let updated = "export APULSE_DIAG=0\nexport APULSE_YIELD_PATH=/tmp/soloist.yield\nexport SOLOIST_DMIX_FIX=1";
+    for (tag, start) in [("midi", fresh), ("midi-updated", updated)] {
+        loop_opens_with(tag, start).await;
+    }
+}
+
+async fn loop_opens_with(tag: &str, start: &str) {
+    let mut p = harness::start(tag, None).await;
+    p.boot_soloist(start);
     p.has_loop();
     let before = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
     p.now("{}", "paused", 1000);
     p.listen(5000).await;
     assert_eq!((p.plays_into().as_str(), p.soloist_env("SOLOIST_DMIX_FIX").as_str()), ("jarvis_spotify", "0"));
+    assert_eq!(p.soloist_env("APULSE_YIELD_PATH"), "/tmp/soloist.yield.disabled");
+    p.listen(4000).await;
+    assert_eq!(p.starts().len(), 1, "перезапускает один раз");
+    // Первая 0.3.7 ставила вставку раньше, и её перебивали: она переезжает.
+    let now = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
+    let (from, to) = (now.find("# Плагин Spotify").unwrap(), now.find("nohup true").unwrap());
+    let block = now[from..to].to_string();
+    std::fs::write(p.solo.join("start.sh"), format!("{block}{}", now.replace(&block, ""))).unwrap();
+    p.listen(4000).await;
+    assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), now);
     // Паузе вместо приглушения эта переменная нужна по-прежнему: возвращаем как было.
     let mut pause = p.settings.clone();
     pause["pause"] = json!(true);
@@ -2171,6 +2191,39 @@ async fn music_stays_quiet_while_alice_speaks() {
     p.mixer_users(2);
     p.listen(1000).await;
     assert!(loud(&p) > 0.45, "{}", loud(&p));
+    p.finish().await;
+    let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
+    let _ = std::fs::remove_file(capture);
+}
+
+/// На Миди к микшеру всегда подключён системный процесс. Это не Алиса: договорила — музыка возвращается.
+#[tokio::test(flavor = "current_thread")]
+async fn music_comes_back_where_the_mixer_is_always_taken() {
+    use base64::Engine;
+    let capture = std::env::temp_dir().join(format!("spotify-midi-capture-{}.sh", std::process::id()));
+    std::fs::write(&capture, "head -c 3840 /dev/zero | tr '\\0' '\\20' > \"$0.pcm\"\nwhile cat \"$0.pcm\"; do sleep 0.02; done\n").unwrap();
+    let env = [("JARVIS_SPOTIFY_CAPTURE", format!("sh {}", capture.display())), ("JARVIS_SPOTIFY_APLAY", "cat".to_string())];
+    let mut p = harness::start_env("taken", None, json!({}), &env).await;
+    p.mixer_users(2);
+    p.playing();
+    let loud = |p: &harness::Plug| {
+        let pcm = p.told.iter().rev().find(|(m, c)| m == "music.pcm" && !c["pcm"].as_str().unwrap().is_empty()).unwrap().1["pcm"].clone();
+        let raw = base64::engine::general_purpose::STANDARD.decode(pcm.as_str().unwrap()).unwrap();
+        i16::from_le_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]) as f64 / 0x1010 as f64
+    };
+    p.listen(2500).await;
+    let full = loud(&p);
+    p.alice(true);
+    p.listen(1000).await;
+    assert!(loud(&p) < full * 0.3, "{full} → {}", loud(&p));
+    // Алиса заговорила отдельным потоком и ещё говорит, а отметку мост уже снял.
+    p.mixer_users(3);
+    p.alice(false);
+    p.listen(1500).await;
+    assert!(loud(&p) < full * 0.3, "{}", loud(&p));
+    p.mixer_users(2);
+    p.listen(2500).await;
+    assert!(loud(&p) > full * 0.8, "{full} → {}", loud(&p));
     p.finish().await;
     let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
     let _ = std::fs::remove_file(capture);

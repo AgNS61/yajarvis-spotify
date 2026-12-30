@@ -1566,14 +1566,21 @@ const ALICE_EVERY: Duration = Duration::from_millis(100);
 
 /// Алиса договорила, если к динамику столько никто другой не подключён.
 const ALICE_TAIL: Duration = Duration::from_millis(500);
+/// Как часто пересчитывать подключённых к микшеру, пока Алиса молчит.
+const COUNT_EVERY: Duration = Duration::from_secs(1);
 /// Дольше после снятой отметки не ждём: к микшеру мог надолго подключиться кто-то посторонний.
 const ALICE_MAX: Duration = Duration::from_secs(300);
 
 /// Держит музыку тихой, пока Алиса слушает, думает и отвечает. Ядро приглушает её лишь на пару секунд после
 /// вопроса. Мост Soloist ставит отметку на весь разговор, но через 30 с снимает её для страховки, поэтому
-/// после неё смотрим, звучит ли вместе с музыкой кто-то ещё.
+/// после неё смотрим, звучит ли вместе с музыкой кто-то, кого до вопроса не было. На Станции Миди к микшеру
+/// всегда подключён системный процесс, и он не в счёт.
 async fn mind_alice(speaker: Arc<Speaker>, level: Arc<tokio::sync::watch::Sender<Level>>, volume: relay::Volume) {
     let (mut marked, mut quiet_until): (Option<Instant>, Option<Instant>) = (None, None);
+    // Меньшее из двух последних: Алиса подключается чуть раньше отметки, и сама она не «обычный» сосед.
+    let (mut usual, mut last, mut counted): (u64, u64, Option<Instant>) = (0, 0, None);
+    // Кто подключён к микшеру, кроме нас самих.
+    let others = || speaker.mixer_users().saturating_sub(volume.live() as u64);
     loop {
         let now = Instant::now();
         let busy = speaker.alice_is_busy();
@@ -1581,8 +1588,11 @@ async fn mind_alice(speaker: Arc<Speaker>, level: Arc<tokio::sync::watch::Sender
             marked = Some(now);
         }
         let still = quiet_until.is_some_and(|at| now < at);
-        if busy || (still && marked.is_some_and(|at| now - at < ALICE_MAX) && speaker.someone_else_plays()) {
+        if busy || (still && marked.is_some_and(|at| now - at < ALICE_MAX) && others() > usual) {
             quiet_until = Some(now + ALICE_TAIL);
+        } else if !still && counted.is_none_or(|at| now - at >= COUNT_EVERY) {
+            let count = others();
+            (usual, last, counted) = (count.min(last), count, Some(now));
         }
         let full = Some(level.borrow().full as f32).filter(|v| *v > 0.0).unwrap_or(relay::NORMAL);
         volume.hush((busy || still).then_some(full));

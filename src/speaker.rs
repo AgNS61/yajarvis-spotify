@@ -113,9 +113,9 @@ impl Speaker {
         self.mixer().map(|(size, _)| size).filter(|size| *size != MIXER)
     }
 
-    /// Вместе с музыкой, которую играет плагин, звучит кто-то ещё.
-    pub fn someone_else_plays(&self) -> bool {
-        self.mixer().is_some_and(|(_, users)| users > 1)
+    /// Сколько процессов сейчас подключено к общему микшеру.
+    pub fn mixer_users(&self) -> u64 {
+        self.mixer().map_or(0, |(_, users)| users)
     }
 
     /// Из динамика ничего не идёт, и Soloist его не уступал.

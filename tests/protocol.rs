@@ -348,6 +348,14 @@ mod harness {
             let env = std::fs::read_to_string(self.root.join("sys/proc").join(pid.trim()).join("environ")).unwrap();
             env.split('\0').find_map(|v| v.strip_prefix(name)?.strip_prefix('=')).unwrap_or("").to_string()
         }
+        /// Модуль петли лежит в прошивке, но сама петля не загружена.
+        pub fn has_loop_module(&self) {
+            let (proc, module) = (self.root.join("sys/proc/sys/kernel"), self.root.join("sys/lib/modules/5.4/kernel/sound/drivers"));
+            std::fs::create_dir_all(&proc).unwrap();
+            std::fs::create_dir_all(&module).unwrap();
+            std::fs::write(proc.join("osrelease"), "5.4\n").unwrap();
+            std::fs::write(module.join("snd-aloop.ko"), "").unwrap();
+        }
         /// В прошивке есть звуковая петля ALSA.
         pub fn has_loop(&self) {
             std::fs::create_dir_all(self.root.join("sys/proc/asound/Loopback")).unwrap();
@@ -1955,6 +1963,19 @@ async fn deaf_start_script_is_not_repeated_forever() {
     p.finish().await;
 }
 
+/// Петля в прошивке есть, но не загружается. Настоящий `start.sh` работает дольше, чем плагин между двумя проверками,
+/// и счёт попыток начинался заново: Soloist перезапускался без конца, около десяти раз в минуту.
+#[tokio::test(flavor = "current_thread")]
+async fn slow_start_script_is_not_repeated_forever() {
+    let mut p = harness::start("slowstart", None).await;
+    p.boot_soloist("sleep 4");
+    p.has_loop_module();
+    p.now("{}", "paused", 1000);
+    p.listen(27_000).await;
+    assert_eq!(p.starts().len(), 2);
+    p.finish().await;
+}
+
 /// Звук идёт через ядро: на время голоса ядро приглушает музыку громкостью и паузу не ставит.
 #[tokio::test(flavor = "current_thread")]
 async fn sound_through_the_core_is_ducked_instead_of_paused() {
@@ -2150,23 +2171,49 @@ async fn resume_does_not_wait_for_a_shared_speaker() {
     p.finish().await;
 }
 
+/// Звук Soloist и `aplay` для тестов громкости: 20 мс отсчётов 0x1010 каждые 20 мс, пока музыка не выключена.
+struct Tone(std::path::PathBuf);
+
+impl Tone {
+    fn new(tag: &str) -> Tone {
+        let dir = std::env::temp_dir().join(format!("spotify-tone-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("capture.sh"), "head -c 3840 /dev/zero | tr '\\0' '\\20' > \"$0.pcm\"\n\
+            while :; do if [ -e \"$0.off\" ]; then head -c 3840 /dev/zero; else cat \"$0.pcm\"; fi; sleep 0.02; done\n").unwrap();
+        std::fs::write(dir.join("aplay.sh"), "cat > /dev/null\n").unwrap();
+        Tone(dir)
+    }
+    fn env(&self) -> [(&'static str, String); 2] {
+        let run = |file: &str| format!("sh {}", self.0.join(file).display());
+        [("JARVIS_SPOTIFY_CAPTURE", run("capture.sh")), ("JARVIS_SPOTIFY_APLAY", run("aplay.sh"))]
+    }
+    fn on(&self, on: bool) {
+        let off = self.0.join("capture.sh.off");
+        if on { std::fs::remove_file(off).unwrap() } else { std::fs::write(off, "").unwrap() }
+    }
+}
+
+impl Drop for Tone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Громкость последнего отсчёта, который плагин отдал ядру.
+fn loud(p: &harness::Plug) -> f64 {
+    use base64::Engine;
+    let pcm = p.told.iter().rev().find(|(m, c)| m == "music.pcm" && !c["pcm"].as_str().unwrap().is_empty()).unwrap().1["pcm"].clone();
+    let raw = base64::engine::general_purpose::STANDARD.decode(pcm.as_str().unwrap()).unwrap();
+    i16::from_le_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]) as f64 / 0x1010 as f64
+}
+
 /// Ядро приглушает музыку под Алису лишь на пару секунд, а рассказывать она может долго. Пока мост Soloist
 /// отмечает, что она занята, плагин держит музыку тихой сам.
 #[tokio::test(flavor = "current_thread")]
 async fn music_stays_quiet_while_alice_speaks() {
-    use base64::Engine;
-    let capture = std::env::temp_dir().join(format!("spotify-alice-capture-{}.sh", std::process::id()));
-    // 20 мс звука 0x1010 каждые 20 мс.
-    std::fs::write(&capture, "head -c 3840 /dev/zero | tr '\\0' '\\20' > \"$0.pcm\"\nwhile cat \"$0.pcm\"; do sleep 0.02; done\n").unwrap();
-    let env = [("JARVIS_SPOTIFY_CAPTURE", format!("sh {}", capture.display())), ("JARVIS_SPOTIFY_APLAY", "cat".to_string())];
-    let mut p = harness::start_env("hush", None, json!({}), &env).await;
+    let tone = Tone::new("hush");
+    let mut p = harness::start_env("hush", None, json!({}), &tone.env()).await;
     p.playing();
-    // Последний отсчёт, который плагин отдал ядру.
-    let loud = |p: &harness::Plug| {
-        let pcm = p.told.iter().rev().find(|(m, c)| m == "music.pcm" && !c["pcm"].as_str().unwrap().is_empty()).unwrap().1["pcm"].clone();
-        let raw = base64::engine::general_purpose::STANDARD.decode(pcm.as_str().unwrap()).unwrap();
-        i16::from_le_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]) as f64 / 0x1010 as f64
-    };
     p.listen(1500).await;
     let full = loud(&p);
     assert!(full > 0.4, "{full}");
@@ -2192,25 +2239,15 @@ async fn music_stays_quiet_while_alice_speaks() {
     p.listen(1000).await;
     assert!(loud(&p) > 0.45, "{}", loud(&p));
     p.finish().await;
-    let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
-    let _ = std::fs::remove_file(capture);
 }
 
 /// На Миди к микшеру всегда подключён системный процесс. Это не Алиса: договорила — музыка возвращается.
 #[tokio::test(flavor = "current_thread")]
 async fn music_comes_back_where_the_mixer_is_always_taken() {
-    use base64::Engine;
-    let capture = std::env::temp_dir().join(format!("spotify-midi-capture-{}.sh", std::process::id()));
-    std::fs::write(&capture, "head -c 3840 /dev/zero | tr '\\0' '\\20' > \"$0.pcm\"\nwhile cat \"$0.pcm\"; do sleep 0.02; done\n").unwrap();
-    let env = [("JARVIS_SPOTIFY_CAPTURE", format!("sh {}", capture.display())), ("JARVIS_SPOTIFY_APLAY", "cat".to_string())];
-    let mut p = harness::start_env("taken", None, json!({}), &env).await;
+    let tone = Tone::new("taken");
+    let mut p = harness::start_env("taken", None, json!({}), &tone.env()).await;
     p.mixer_users(2);
     p.playing();
-    let loud = |p: &harness::Plug| {
-        let pcm = p.told.iter().rev().find(|(m, c)| m == "music.pcm" && !c["pcm"].as_str().unwrap().is_empty()).unwrap().1["pcm"].clone();
-        let raw = base64::engine::general_purpose::STANDARD.decode(pcm.as_str().unwrap()).unwrap();
-        i16::from_le_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]) as f64 / 0x1010 as f64
-    };
     p.listen(2500).await;
     let full = loud(&p);
     p.alice(true);
@@ -2225,8 +2262,33 @@ async fn music_comes_back_where_the_mixer_is_always_taken() {
     p.listen(2500).await;
     assert!(loud(&p) > full * 0.8, "{full} → {}", loud(&p));
     p.finish().await;
-    let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
-    let _ = std::fs::remove_file(capture);
+}
+
+/// Там же, но Алису спросили сразу после паузы: плагин от микшера уже отключился и сам себя не считает.
+#[tokio::test(flavor = "current_thread")]
+async fn question_right_after_a_pause_does_not_leave_music_quiet() {
+    let tone = Tone::new("gate");
+    let mut p = harness::start_env("gate", None, json!({}), &tone.env()).await;
+    p.mixer_users(2);
+    p.playing();
+    p.listen(3000).await;
+    let full = loud(&p);
+    tone.on(false);
+    p.listen(1600).await;
+    p.mixer_users(1);
+    p.listen(1300).await;
+    p.alice(true);
+    p.mixer_users(2);
+    p.listen(2000).await;
+    p.alice(false);
+    p.mixer_users(1);
+    p.listen(200).await;
+    tone.on(true);
+    p.listen(100).await;
+    p.mixer_users(2);
+    p.listen(4000).await;
+    assert!(loud(&p) > full * 0.8, "{full} → {}", loud(&p));
+    p.finish().await;
 }
 
 /// Микшер Яндекса не чистит место убитого плеера: следующий звук виснет, колонка молчит. Поэтому `aplay`

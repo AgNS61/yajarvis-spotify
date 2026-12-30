@@ -15,7 +15,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -158,9 +158,10 @@ pub fn available(soloist_dir: &Path) -> bool {
     std::fs::read_to_string(soloist_dir.join(SOLOIST_CONF)).is_ok_and(|c| c.contains("Loopback"))
 }
 
-/// Громкость, которую задаёт ядро через `volume`, когда последний раз был слышен звук и говорит ли Алиса.
+/// Громкость, которую задаёт ядро через `volume`, когда последний раз был слышен звук, говорит ли Алиса и подключён
+/// ли сейчас к общему микшеру наш `aplay`.
 #[derive(Clone)]
-pub struct Volume(Arc<AtomicU32>, Arc<Mutex<Option<Instant>>>, Arc<AtomicU32>);
+pub struct Volume(Arc<AtomicU32>, Arc<Mutex<Option<Instant>>>, Arc<AtomicU32>, Arc<AtomicBool>);
 
 /// Как ядро приглушает музыку под голосом (`music_gain` в YaJarvis): доля громкости и потолок.
 const DUCK_RATIO: f32 = 0.22;
@@ -168,7 +169,7 @@ const DUCK_MAX: f32 = 0.18;
 
 impl Default for Volume {
     fn default() -> Self {
-        Volume(Arc::new(AtomicU32::new(NORMAL.to_bits())), Arc::default(), Arc::new(AtomicU32::new(f32::INFINITY.to_bits())))
+        Volume(Arc::new(AtomicU32::new(NORMAL.to_bits())), Arc::default(), Arc::new(AtomicU32::new(f32::INFINITY.to_bits())), Arc::default())
     }
 }
 
@@ -189,6 +190,10 @@ impl Volume {
     /// `start.sh`, и он снова занимает динамик сам.
     pub fn live(&self) -> bool {
         self.1.lock().unwrap().is_some_and(|at| at.elapsed() < LIVE)
+    }
+    /// Наш `aplay` сейчас играет в общий микшер.
+    pub fn on_mixer(&self) -> bool {
+        self.3.load(Ordering::Relaxed)
     }
     fn heard(&self) {
         *self.1.lock().unwrap() = Some(Instant::now());
@@ -256,7 +261,7 @@ async fn run(capture: &[String], volume: &Volume, aplay: &[String], core: &Core)
             return Err(std::io::Error::other("arecord завершился"));
         }
         // Тишину не играем: вывод без музыки не держим.
-        if audible(&buf[..n]) && !session(&mut input, &mut buf, n, volume, Output::new(aplay, core)).await? {
+        if audible(&buf[..n]) && !session(&mut input, &mut buf, n, volume, Output::new(aplay, core, volume)).await? {
             return Err(std::io::Error::other("arecord завершился"));
         }
     }
@@ -307,6 +312,7 @@ async fn session(
 struct Output<'a> {
     aplay: &'a [String],
     core: &'a Core,
+    volume: &'a Volume,
     first: bool,
     /// Ядро ведёт поток. None — играем сами и иногда спрашиваем снова.
     active: bool,
@@ -351,8 +357,8 @@ struct Local {
 }
 
 impl<'a> Output<'a> {
-    fn new(aplay: &'a [String], core: &'a Core) -> Self {
-        Self { aplay, core, first: true, active: false, ask_at: Some(Instant::now()), device: None, local: None }
+    fn new(aplay: &'a [String], core: &'a Core, volume: &'a Volume) -> Self {
+        Self { aplay, core, volume, first: true, active: false, ask_at: Some(Instant::now()), device: None, local: None }
     }
 
     /// Спросить ядро, что играть здесь. None — всё, как есть.
@@ -405,6 +411,7 @@ impl<'a> Output<'a> {
             )?;
             let input = child.0.stdin.take().ok_or_else(|| std::io::Error::other("нет входа aplay"))?;
             self.local = Some(Local { child, input, device: self.device.clone() });
+            self.volume.3.store(self.device.is_none(), Ordering::Relaxed);
         }
         let Some(local) = self.local.as_mut() else { return Ok(()) };
         tokio::time::timeout(WRITE_TIMEOUT, local.input.write_all(pcm))
@@ -434,6 +441,7 @@ impl<'a> Output<'a> {
                 let _ = child.0.kill().await;
             }
         }
+        self.volume.3.store(false, Ordering::Relaxed);
     }
 }
 

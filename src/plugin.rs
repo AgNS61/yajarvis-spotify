@@ -1417,9 +1417,10 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
             }
             _ => {}
         }
-        if right {
+        // Пока Soloist перезапускается, его окружения не видно: это ещё не успех.
+        if right && env.is_some() {
             tries = 0;
-        } else if env.is_some() && tries < GUIDE_TRIES && sh.quiet_now().await {
+        } else if !right && env.is_some() && tries < GUIDE_TRIES && sh.quiet_now().await {
             tries += 1;
             login.restart_soloist();
         }
@@ -1569,7 +1570,7 @@ const ALICE_TAIL: Duration = Duration::from_millis(500);
 /// Как часто пересчитывать подключённых к микшеру, пока Алиса молчит.
 const COUNT_EVERY: Duration = Duration::from_secs(1);
 /// Дольше после снятой отметки не ждём: к микшеру мог надолго подключиться кто-то посторонний.
-const ALICE_MAX: Duration = Duration::from_secs(300);
+const ALICE_MAX: Duration = Duration::from_secs(120);
 
 /// Держит музыку тихой, пока Алиса слушает, думает и отвечает. Ядро приглушает её лишь на пару секунд после
 /// вопроса. Мост Soloist ставит отметку на весь разговор, но через 30 с снимает её для страховки, поэтому
@@ -1580,7 +1581,7 @@ async fn mind_alice(speaker: Arc<Speaker>, level: Arc<tokio::sync::watch::Sender
     // Меньшее из двух последних: Алиса подключается чуть раньше отметки, и сама она не «обычный» сосед.
     let (mut usual, mut last, mut counted): (u64, u64, Option<Instant>) = (0, 0, None);
     // Кто подключён к микшеру, кроме нас самих.
-    let others = || speaker.mixer_users().saturating_sub(volume.live() as u64);
+    let others = || speaker.mixer_users().saturating_sub(volume.on_mixer() as u64);
     loop {
         let now = Instant::now();
         let busy = speaker.alice_is_busy();
